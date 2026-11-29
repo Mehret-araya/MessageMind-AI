@@ -1,0 +1,122 @@
+# MessageMind AI — System Architecture
+
+**Version:** 1.0
+
+## 1. Architecture Overview
+
+MessageMind AI uses a modular monolithic architecture with one background worker and one PostgreSQL database.
+
+## 2. Main Components
+
+### Frontend — React + TypeScript
+Responsibilities:
+- Display the email dashboard.
+- Show message priority and deadlines.
+- Display read status and action completion.
+- Allow the user to correct classifications.
+- Display synchronization and system health.
+
+### Backend — Python + FastAPI
+Responsibilities:
+- Handle application API requests.
+- Manage Gmail authentication.
+- Coordinate email synchronization.
+- Manage AI classification.
+- Calculate message priority.
+- Manage user corrections.
+
+### Gmail Integration
+Responsibilities:
+- Authenticate through Google OAuth.
+- Retrieve messages using Gmail API.
+- Synchronize new messages and changes.
+- Retrieve sent messages for reply detection.
+- Preserve Gmail read status without changing it.
+
+### AI Processing
+Responsibilities:
+- Apply deterministic filtering rules.
+- Analyze relevant messages using a pretrained LLM.
+- Extract intent, response requirements and deadlines.
+- Return structured JSON.
+- Validate extracted deadline evidence.
+
+### Database — PostgreSQL + pgvector
+Responsibilities:
+- Store messages and thread relationships.
+- Store extracted facts and message states.
+- Store synchronization history.
+- Store processing jobs and errors.
+- Store user corrections and future retrieval embeddings.
+
+### Background Worker
+Responsibilities:
+- Process Gmail synchronization jobs.
+- Process AI classification jobs.
+- Retry temporary failures.
+- Record failed jobs for review.
+
+## 3. High-Level Data Flow
+
+1. The user connects Gmail through OAuth.
+2. The backend retrieves messages from Gmail.
+3. Messages are stored in PostgreSQL.
+4. The background worker processes messages.
+5. Rules filter messages that do not need AI analysis.
+6. The LLM extracts relevant information from eligible messages.
+7. The backend validates the extracted information.
+8. The priority engine calculates current priority.
+9. The frontend displays the results.
+
+## 4. Architecture Diagram
+
+```text
+                 USER
+                   |
+                   v
+          REACT + TYPESCRIPT
+              FRONTEND
+                   |
+                   v
+            FASTAPI BACKEND
+                   |
+          +--------+--------+
+          |                 |
+          v                 v
+     GMAIL API        POSTGRESQL
+          |             DATABASE
+          |                 |
+          v                 v
+    EMAIL SYNC         BACKGROUND
+                        WORKER
+                           |
+                    +------+------+
+                    |             |
+                    v             v
+                 RULES          LLM API
+                    |             |
+                    +------+------+
+                           |
+                           v
+                  VALIDATED RESULTS
+                           |
+                           v
+                   PRIORITY ENGINE
+                           |
+                           v
+                    FRONTEND VIEW
+```
+
+## 5. Security Principles
+
+- Use the minimum Gmail OAuth permission required.
+- Encrypt OAuth tokens at rest.
+- Never log message bodies or access tokens.
+- Keep AI processing separate from Gmail synchronization.
+- Never automatically send, delete, archive, label or mark Gmail messages as read.
+
+## 6. Architecture Decision
+
+The v1 system uses a modular monolith rather than microservices because it is a single-user application and does not need distributed service complexity.
+
+**Document status:** Initial architecture specification for MessageMind AI v1.
