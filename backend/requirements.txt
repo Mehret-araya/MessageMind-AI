@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+asyncpg
+pydantic-settings
+python-dotenv
+httpx
+google-api-python-client
+google-auth
+google-auth-oauthlib
