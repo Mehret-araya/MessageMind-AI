@@ -1,0 +1,16 @@
+﻿services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: messagemind-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: messagemind
+      POSTGRES_USER: messagemind
+      POSTGRES_PASSWORD: change_this_local_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - messagemind_postgres_data:/var/lib/postgresql/data
+
+volumes:
+  messagemind_postgres_data:
