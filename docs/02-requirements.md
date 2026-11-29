@@ -93,4 +93,6 @@ The first version shall:
 
 ## 6. Acceptance Principle
 
-Each
+Each functional and non-functional requirement shall have a clear verification method. A feature shall only be considered complete when its relevant acceptance criteria have been successfully verified and documented.
+
+**Document status:** Initial software requirements specification for MessageMind AI v1.
