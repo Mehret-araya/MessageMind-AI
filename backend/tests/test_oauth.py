@@ -1,3 +1,5 @@
+import io
+import logging
 import os
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -7,7 +9,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from google.auth.exceptions import RefreshError
 from pydantic import SecretStr, ValidationError
-from requests import RequestException
+from requests import RequestException, Timeout
 
 TEST_DATABASE_ENV = {
     "POSTGRES_DB": "test_database",
@@ -23,14 +25,30 @@ TEST_DATABASE_ENV = {
 
 def load_modules():
     with patch.dict(os.environ, TEST_DATABASE_ENV, clear=False):
+        from app.access_logging import (
+            QueryStringRedactingFilter,
+            install_uvicorn_access_log_filter,
+        )
         from app import oauth
         from app import main
         from app.config import Settings
 
-    return oauth, main, Settings
+    return (
+        oauth,
+        main,
+        Settings,
+        QueryStringRedactingFilter,
+        install_uvicorn_access_log_filter,
+    )
 
 
-oauth, main, Settings = load_modules()
+(
+    oauth,
+    main,
+    Settings,
+    QueryStringRedactingFilter,
+    install_uvicorn_access_log_filter,
+) = load_modules()
 oauth.settings.google_oauth_client_id = TEST_DATABASE_ENV["GOOGLE_OAUTH_CLIENT_ID"]
 oauth.settings.google_oauth_client_secret = SecretStr(
     TEST_DATABASE_ENV["GOOGLE_OAUTH_CLIENT_SECRET"]
@@ -201,6 +219,69 @@ class OAuthRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
 
 
+class AccessLogRedactionTests(unittest.TestCase):
+    def test_uvicorn_access_logs_redact_query_and_preserve_operational_fields(self):
+        install_uvicorn_access_log_filter()
+        access_logger = logging.getLogger("uvicorn.access")
+        log_output = io.StringIO()
+        handler = logging.StreamHandler(log_output)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        original_propagate = access_logger.propagate
+        access_logger.propagate = False
+        access_logger.addHandler(handler)
+        record = logging.LogRecord(
+            name="uvicorn.access",
+            level=logging.INFO,
+            pathname="uvicorn/protocols/http/h11_impl.py",
+            lineno=473,
+            msg='%s - "%s %s HTTP/%s" %d',
+            args=(
+                "127.0.0.1:54321",
+                "GET",
+                "/oauth/google/callback?code=authorization-code-secret&state=oauth-state-secret",
+                "1.1",
+                400,
+            ),
+            exc_info=None,
+        )
+
+        try:
+            access_logger.handle(record)
+            formatted = log_output.getvalue()
+        finally:
+            access_logger.removeHandler(handler)
+            access_logger.propagate = original_propagate
+            handler.close()
+            log_output.close()
+
+        self.assertIn("/oauth/google/callback", formatted)
+        self.assertIn("GET", formatted)
+        self.assertIn("400", formatted)
+        self.assertNotIn("authorization-code-secret", formatted)
+        self.assertNotIn("oauth-state-secret", formatted)
+
+    def test_filter_is_installed_once_on_uvicorn_access_logger(self):
+        access_logger = logging.getLogger("uvicorn.access")
+        original_filters = list(access_logger.filters)
+        try:
+            access_logger.filters = [
+                log_filter
+                for log_filter in access_logger.filters
+                if not isinstance(log_filter, QueryStringRedactingFilter)
+            ]
+            install_uvicorn_access_log_filter()
+            install_uvicorn_access_log_filter()
+            self.assertEqual(
+                sum(
+                    isinstance(log_filter, QueryStringRedactingFilter)
+                    for log_filter in access_logger.filters
+                ),
+                1,
+            )
+        finally:
+            access_logger.filters = original_filters
+
+
 class OAuthTransactionTests(unittest.IsolatedAsyncioTestCase):
     class MappingResult:
         def __init__(self, rows):
@@ -310,6 +391,154 @@ class OAuthTransactionTests(unittest.IsolatedAsyncioTestCase):
         update_session.commit.assert_awaited_once()
 
 
+class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
+    class Result:
+        def __init__(self, rows=None, first=None):
+            self.rows = rows or []
+            self.first_row = first
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self.rows
+
+        def first(self):
+            return self.first_row
+
+    class Session:
+        def __init__(
+            self,
+            rows=None,
+            first=None,
+            execute_error=None,
+            commit_error=None,
+        ):
+            self.result = OAuthRevocationRouteTests.Result(rows, first)
+            self.execute_error = execute_error
+            self.commit_error = commit_error
+            self.execute_calls = []
+            self.commits = 0
+            self.rollbacks = 0
+
+        async def execute(self, statement, parameters=None):
+            self.execute_calls.append((str(statement), parameters))
+            if self.execute_error:
+                raise self.execute_error
+            return self.result
+
+        async def commit(self):
+            self.commits += 1
+            if self.commit_error:
+                raise self.commit_error
+
+        async def rollback(self):
+            self.rollbacks += 1
+
+    async def invoke_with_sessions(self, sessions, revoke_side_effect=None):
+        iterator = iter(sessions)
+
+        async def fake_get_session():
+            yield next(iterator)
+
+        with patch.object(main, "get_session", side_effect=fake_get_session):
+            with patch.object(
+                main,
+                "revoke_credentials",
+                side_effect=revoke_side_effect,
+            ) as revoke:
+                self.revoke_mock = revoke
+                result = await main.revoke_google_oauth()
+        return result, revoke
+
+    async def test_missing_account_does_not_contact_google(self):
+        session = self.Session(rows=[])
+        with self.assertRaises(HTTPException) as raised:
+            await self.invoke_with_sessions([session])
+        self.assertEqual(raised.exception.status_code, 404)
+        self.assertEqual(raised.exception.detail, {"status": "gmail_not_connected"})
+        self.assertEqual(session.rollbacks, 1)
+        self.revoke_mock.assert_not_called()
+
+    async def test_multiple_active_accounts_do_not_contact_google(self):
+        session = self.Session(
+            rows=[
+                {"id": "first", "encrypted_refresh_token": "first-token"},
+                {"id": "second", "encrypted_refresh_token": "second-token"},
+            ]
+        )
+        with self.assertRaises(HTTPException) as raised:
+            await self.invoke_with_sessions([session])
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(
+            raised.exception.detail,
+            {"status": "multiple_active_accounts_not_supported"},
+        )
+        self.assertEqual(session.rollbacks, 1)
+        self.revoke_mock.assert_not_called()
+
+    async def test_google_revocation_failure_preserves_local_account(self):
+        session = self.Session(
+            rows=[{"id": "account", "encrypted_refresh_token": "encrypted-token"}]
+        )
+        with self.assertRaises(HTTPException) as raised:
+            await self.invoke_with_sessions(
+                [session],
+                revoke_side_effect=oauth.OAuthStateError("network timeout"),
+            )
+        self.assertEqual(raised.exception.status_code, 502)
+        self.assertEqual(
+            raised.exception.detail,
+            {"status": "revocation_not_confirmed"},
+        )
+        self.assertEqual(len(session.execute_calls), 1)
+        self.assertEqual(session.commits, 1)
+
+    async def test_database_update_failure_after_remote_success_is_explicit(self):
+        lookup = self.Session(
+            rows=[{"id": "account", "encrypted_refresh_token": "encrypted-token"}]
+        )
+        update = self.Session(
+            first={"id": "account"},
+            commit_error=main.SQLAlchemyError("private database detail"),
+        )
+        with self.assertRaises(HTTPException) as raised:
+            await self.invoke_with_sessions(
+                [lookup, update],
+                revoke_side_effect=None,
+            )
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(
+            raised.exception.detail,
+            {"status": "remote_revoked_local_disconnect_unconfirmed"},
+        )
+        self.assertEqual(lookup.commits, 1)
+        self.assertEqual(update.rollbacks, 1)
+        self.assertNotIn("private database detail", str(raised.exception.detail))
+        update_statement, update_parameters = update.execute_calls[0]
+        self.assertIn("encrypted_refresh_token = :encrypted_refresh_token", update_statement)
+        self.assertEqual(
+            update_parameters["encrypted_refresh_token"],
+            "encrypted-token",
+        )
+
+    async def test_database_update_statement_failure_after_remote_success(self):
+        lookup = self.Session(
+            rows=[{"id": "account", "encrypted_refresh_token": "encrypted-token"}]
+        )
+        update = self.Session(
+            execute_error=main.SQLAlchemyError("private database detail")
+        )
+        with self.assertRaises(HTTPException) as raised:
+            await self.invoke_with_sessions([lookup, update])
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(
+            raised.exception.detail,
+            {"status": "remote_revoked_local_disconnect_unconfirmed"},
+        )
+        self.assertEqual(update.rollbacks, 1)
+
+
 class PrimaryAccountTests(unittest.TestCase):
     def test_different_primary_account_is_rejected(self):
         with self.assertRaises(HTTPException) as raised:
@@ -364,6 +593,23 @@ class TokenLifecycleTests(unittest.TestCase):
         with patch("app.oauth.requests.post", return_value=response):
             with self.assertRaises(oauth.OAuthStateError):
                 oauth.revoke_credentials(encrypted)
+
+    def test_revocation_timeout_is_safe_without_automatic_retry(self):
+        encrypted = oauth.encrypt_refresh_token("refresh-token")
+        with patch(
+            "app.oauth.requests.post",
+            side_effect=Timeout("timeout"),
+        ) as request:
+            with self.assertRaises(oauth.OAuthStateError):
+                oauth.revoke_credentials(encrypted)
+        request.assert_called_once()
+
+    def test_repeated_revocation_is_sent_once_per_explicit_call(self):
+        encrypted = oauth.encrypt_refresh_token("refresh-token")
+        with patch("app.oauth.requests.post", return_value=Mock(ok=True)) as request:
+            oauth.revoke_credentials(encrypted)
+            oauth.revoke_credentials(encrypted)
+        self.assertEqual(request.call_count, 2)
 
 
 class OAuthMigrationTests(unittest.TestCase):
