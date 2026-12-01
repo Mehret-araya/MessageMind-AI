@@ -1,14 +1,53 @@
-from fastapi import FastAPI, HTTPException, status
-from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
+from datetime import UTC, datetime, timedelta
+import json
 
-from .database import engine
+from fastapi import FastAPI, HTTPException, Request, Response, status
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+from .config import settings
+from .database import engine, get_session
+from .oauth import (
+    GMAIL_READONLY_SCOPE,
+    OAUTH_COOKIE_NAME,
+    OAuthConfigurationError,
+    OAuthStateError,
+    authorization_url,
+    create_authorization_state,
+    create_browser_binding,
+    encrypt_refresh_token,
+    exchange_authorization_code,
+    gmail_primary_address,
+    revoke_credentials,
+    validate_authorization_code,
+    validate_authorization_state,
+    validate_browser_binding,
+)
 
 app = FastAPI(
     title="MessageMind AI",
     description="A personal AI-powered email triage assistant.",
     version="0.1.0",
 )
+
+
+def oauth_cookie_is_secure() -> bool:
+    return settings.oauth_cookie_secure or settings.google_oauth_redirect_uri.startswith(
+        "https://"
+    )
+
+
+def ensure_primary_account(existing: list[dict], email_address: str) -> None:
+    if len(existing) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"status": "multiple_active_accounts_not_supported"},
+        )
+    if existing and existing[0]["email_address"].lower() != email_address:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"status": "different_primary_gmail_account"},
+        )
 
 
 @app.get("/health")
@@ -34,3 +73,301 @@ async def database_health_check():
         "status": "healthy",
         "database": "available",
     }
+
+
+@app.post("/oauth/google/start")
+async def start_google_oauth():
+    try:
+        state, state_hash = create_authorization_state()
+        binding, binding_hash = create_browser_binding()
+        url = authorization_url(state)
+    except OAuthConfigurationError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"status": "oauth_not_configured"},
+        ) from None
+
+    async for session in get_session():
+        try:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO oauth_authorization_states
+                        (state_hash, browser_binding_hash, redirect_uri, expires_at)
+                    VALUES
+                        (:state_hash, :binding_hash, :redirect_uri, :expires_at)
+                    """
+                ),
+                {
+                    "state_hash": state_hash,
+                    "binding_hash": binding_hash,
+                    "redirect_uri": settings.google_oauth_redirect_uri,
+                    "expires_at": datetime.now(UTC) + timedelta(minutes=10),
+                },
+            )
+            await session.commit()
+        except SQLAlchemyError:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"status": "database_unavailable"},
+            ) from None
+        break
+
+    response = Response(
+        content=json.dumps({"authorization_url": url}),
+        media_type="application/json",
+    )
+    response.set_cookie(
+        key=OAUTH_COOKIE_NAME,
+        value=binding,
+        httponly=True,
+        secure=oauth_cookie_is_secure(),
+        samesite="lax",
+        max_age=600,
+    )
+    return response
+
+
+async def consume_oauth_state(
+    session,
+    state_hash: str,
+    binding_hash: str,
+):
+    consumed = (
+        await session.execute(
+            text(
+                """
+                UPDATE oauth_authorization_states
+                SET consumed_at = NOW()
+                WHERE state_hash = :state_hash
+                  AND browser_binding_hash = :binding_hash
+                  AND redirect_uri = :redirect_uri
+                  AND consumed_at IS NULL
+                  AND expires_at > NOW()
+                RETURNING id, redirect_uri
+                """
+            ),
+            {
+                "state_hash": state_hash,
+                "binding_hash": binding_hash,
+                "redirect_uri": settings.google_oauth_redirect_uri,
+            },
+        )
+    ).mappings().first()
+    await session.commit()
+    if consumed is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"status": "invalid_expired_reused_or_mismatched_state"},
+        )
+    return consumed
+
+
+@app.get("/oauth/google/callback")
+async def google_oauth_callback(
+    request: Request,
+    response: Response,
+    state: str | None = None,
+    code: str | None = None,
+    error: str | None = None,
+):
+    binding = request.cookies.get(OAUTH_COOKIE_NAME)
+    try:
+        state_hash = validate_authorization_state(state)
+        binding_hash = validate_browser_binding(binding)
+    except OAuthStateError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"status": "invalid_or_missing_oauth_binding"},
+        ) from None
+
+    async for session in get_session():
+        try:
+            await consume_oauth_state(session, state_hash, binding_hash)
+        except HTTPException:
+            await session.rollback()
+            raise
+        except SQLAlchemyError:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"status": "database_unavailable"},
+            ) from None
+        break
+
+    response.delete_cookie(
+        key=OAUTH_COOKIE_NAME,
+        httponly=True,
+        secure=oauth_cookie_is_secure(),
+        samesite="lax",
+    )
+
+    if error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"status": "authorization_denied"},
+        )
+    if not code:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"status": "authorization_failed"},
+        )
+
+    try:
+        code = validate_authorization_code(code)
+        credentials = exchange_authorization_code(code)
+        email_address = gmail_primary_address(credentials)
+        refresh_token = credentials.refresh_token
+        if not refresh_token:
+            raise OAuthStateError("Google did not return a refresh token")
+        encrypted_refresh_token = encrypt_refresh_token(refresh_token)
+    except OAuthStateError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"status": "oauth_exchange_failed"},
+        ) from None
+    except OAuthConfigurationError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"status": "oauth_not_configured"},
+        ) from None
+
+    async for session in get_session():
+        try:
+            existing = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id, email_address
+                        FROM gmail_accounts
+                        WHERE is_active = TRUE
+                        FOR UPDATE
+                        """
+                    )
+                )
+            ).mappings().all()
+            ensure_primary_account(existing, email_address)
+
+            account = (
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO gmail_accounts
+                            (email_address, encrypted_refresh_token, is_active)
+                        VALUES (:email_address, :refresh_token, TRUE)
+                        ON CONFLICT (email_address)
+                        DO UPDATE SET
+                            encrypted_refresh_token = EXCLUDED.encrypted_refresh_token,
+                            is_active = TRUE,
+                            updated_at = NOW()
+                        RETURNING id
+                        """
+                    ),
+                    {
+                        "email_address": email_address,
+                        "refresh_token": encrypted_refresh_token,
+                    },
+                )
+            ).mappings().first()
+
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO gmail_sync_state
+                        (account_id, initial_backfill_completed)
+                    VALUES (:account_id, FALSE)
+                    ON CONFLICT (account_id)
+                    DO UPDATE SET
+                        initial_backfill_completed = FALSE,
+                        updated_at = NOW()
+                    """
+                ),
+                {"account_id": account["id"]},
+            )
+            await session.commit()
+        except HTTPException:
+            await session.rollback()
+            raise
+        except IntegrityError:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"status": "primary_gmail_account_already_connected"},
+            ) from None
+        except SQLAlchemyError:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"status": "database_unavailable"},
+            ) from None
+        break
+
+    return {
+        "status": "connected",
+        "email_address": email_address,
+        "scope": GMAIL_READONLY_SCOPE,
+    }
+
+
+@app.post("/oauth/google/revoke")
+async def revoke_google_oauth():
+    async for session in get_session():
+        try:
+            account = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id, encrypted_refresh_token
+                        FROM gmail_accounts
+                        WHERE is_active = TRUE
+                        LIMIT 2
+                        """
+                    )
+                )
+            ).mappings().all()
+            if not account:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={"status": "gmail_not_connected"},
+                )
+            if len(account) > 1:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"status": "multiple_active_accounts_not_supported"},
+                )
+
+            try:
+                revoke_credentials(account[0]["encrypted_refresh_token"])
+            except OAuthStateError:
+                await session.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail={"status": "revocation_failed"},
+                ) from None
+
+            await session.execute(
+                text(
+                    """
+                    UPDATE gmail_accounts
+                    SET is_active = FALSE,
+                        encrypted_refresh_token = '',
+                        updated_at = NOW()
+                    WHERE id = :id
+                    """
+                ),
+                {"id": account[0]["id"]},
+            )
+            await session.commit()
+        except HTTPException:
+            await session.rollback()
+            raise
+        except SQLAlchemyError:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"status": "database_unavailable"},
+            ) from None
+        break
+
+    return {"status": "disconnected"}
