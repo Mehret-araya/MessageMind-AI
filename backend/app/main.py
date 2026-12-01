@@ -312,6 +312,9 @@ async def google_oauth_callback(
 
 @app.post("/oauth/google/revoke")
 async def revoke_google_oauth():
+    account_id = None
+    encrypted_refresh_token = None
+
     async for session in get_session():
         try:
             account = (
@@ -336,29 +339,56 @@ async def revoke_google_oauth():
                     status_code=status.HTTP_409_CONFLICT,
                     detail={"status": "multiple_active_accounts_not_supported"},
                 )
-
-            try:
-                revoke_credentials(account[0]["encrypted_refresh_token"])
-            except OAuthStateError:
-                await session.rollback()
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail={"status": "revocation_failed"},
-                ) from None
-
-            await session.execute(
-                text(
-                    """
-                    UPDATE gmail_accounts
-                    SET is_active = FALSE,
-                        encrypted_refresh_token = '',
-                        updated_at = NOW()
-                    WHERE id = :id
-                    """
-                ),
-                {"id": account[0]["id"]},
-            )
+            account_id = account[0]["id"]
+            encrypted_refresh_token = account[0]["encrypted_refresh_token"]
             await session.commit()
+        except HTTPException:
+            await session.rollback()
+            raise
+        except SQLAlchemyError:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"status": "database_unavailable"},
+            ) from None
+        break
+
+    try:
+        revoke_credentials(encrypted_refresh_token)
+    except OAuthStateError:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"status": "revocation_failed"},
+        ) from None
+
+    async for session in get_session():
+        try:
+            updated = (
+                await session.execute(
+                    text(
+                        """
+                        UPDATE gmail_accounts
+                        SET is_active = FALSE,
+                            encrypted_refresh_token = '',
+                            updated_at = NOW()
+                        WHERE id = :id
+                          AND is_active = TRUE
+                          AND encrypted_refresh_token = :encrypted_refresh_token
+                        RETURNING id
+                        """
+                    ),
+                    {
+                        "id": account_id,
+                        "encrypted_refresh_token": encrypted_refresh_token,
+                    },
+                )
+            ).mappings().first()
+            await session.commit()
+            if updated is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"status": "gmail_account_changed_during_revocation"},
+                )
         except HTTPException:
             await session.rollback()
             raise
