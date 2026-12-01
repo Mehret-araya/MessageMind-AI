@@ -16,6 +16,10 @@
 | 006 | Gmail aliases | Primary Gmail address only |
 | 007 | Data retention | Local storage, encrypted backups and explicit deletion |
 
+## User Confirmation
+
+On November 30, 2026, the user confirmed the conditional external API approach for v1. This does not approve a specific provider or change the $0 monthly API budget. A provider may only be used after its privacy and retention terms are reviewed and it can be used without incurring charges.
+
 ## Important Combined Rules
 
 1. No paid AI API requests are permitted under the $0 budget.
@@ -43,6 +47,6 @@ Seven project decisions have been selected and documented.
 
 Google Cloud OAuth configuration is postponed and remains incomplete.
 
-Application implementation has not started.
+Only initial database and backend scaffolding exist. Gmail OAuth, synchronization, classification, and the dashboard have not been implemented.
 
 **Phase 0 is not yet complete.**
