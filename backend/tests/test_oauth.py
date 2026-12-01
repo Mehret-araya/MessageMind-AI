@@ -1,6 +1,6 @@
 import os
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
@@ -257,6 +257,58 @@ class OAuthTransactionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(main.SQLAlchemyError):
             await main.consume_oauth_state(session, "a" * 64, "b" * 64)
 
+    async def test_revocation_uses_network_outside_database_transaction(self):
+        select_session = Mock()
+        select_session.commit = AsyncMock()
+        select_session.rollback = AsyncMock()
+
+        class AccountRows:
+            def all(self):
+                return [{
+                    "id": "account-id",
+                    "encrypted_refresh_token": "encrypted-token",
+                }]
+
+        class SelectResult:
+            def mappings(self):
+                return AccountRows()
+
+        select_session.execute = AsyncMock(
+            return_value=SelectResult()
+        )
+
+        update_session = Mock()
+        update_session.commit = AsyncMock()
+        update_session.rollback = AsyncMock()
+
+        class UpdateRows:
+            def first(self):
+                return {"id": "account-id"}
+
+        class UpdateResult:
+            def mappings(self):
+                return UpdateRows()
+
+        update_session.execute = AsyncMock(
+            return_value=UpdateResult()
+        )
+
+        sessions = iter((select_session, update_session))
+
+        async def fake_get_session():
+            yield next(sessions)
+
+        with patch.object(main, "get_session", fake_get_session), patch.object(
+            main,
+            "revoke_credentials",
+        ) as revoke:
+            response = await main.revoke_google_oauth()
+
+        revoke.assert_called_once_with("encrypted-token")
+        self.assertEqual(response, {"status": "disconnected"})
+        select_session.commit.assert_awaited_once()
+        update_session.commit.assert_awaited_once()
+
 
 class PrimaryAccountTests(unittest.TestCase):
     def test_different_primary_account_is_rejected(self):
@@ -341,6 +393,19 @@ class OAuthMigrationTests(unittest.TestCase):
         sql = path.read_text(encoding="utf-8")
         self.assertIn("browser_binding_hash TEXT", sql)
         self.assertIn("uq_gmail_accounts_single_active", sql)
+
+    def test_migration_004_enforces_browser_binding(self):
+        import pathlib
+
+        path = (
+            pathlib.Path(__file__).parents[2]
+            / "database"
+            / "migrations"
+            / "004_oauth_binding_not_null.sql"
+        )
+        sql = path.read_text(encoding="utf-8")
+        self.assertIn("ALTER COLUMN browser_binding_hash SET NOT NULL", sql)
+        self.assertIn("^[0-9a-f]{64}$", sql)
 
 
 if __name__ == "__main__":
