@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 import json
 
@@ -5,6 +6,7 @@ from fastapi import FastAPI, HTTPException, Request, Response, status
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from .access_logging import install_uvicorn_access_log_filter
 from .config import settings
 from .database import engine, get_session
 from .oauth import (
@@ -23,6 +25,8 @@ from .oauth import (
     validate_authorization_state,
     validate_browser_binding,
 )
+
+install_uvicorn_access_log_filter()
 
 app = FastAPI(
     title="MessageMind AI",
@@ -354,11 +358,11 @@ async def revoke_google_oauth():
         break
 
     try:
-        revoke_credentials(encrypted_refresh_token)
+        await asyncio.to_thread(revoke_credentials, encrypted_refresh_token)
     except OAuthStateError:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail={"status": "revocation_failed"},
+            detail={"status": "revocation_not_confirmed"},
         ) from None
 
     async for session in get_session():
@@ -396,7 +400,9 @@ async def revoke_google_oauth():
             await session.rollback()
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"status": "database_unavailable"},
+                detail={
+                    "status": "remote_revoked_local_disconnect_unconfirmed"
+                },
             ) from None
         break
 
