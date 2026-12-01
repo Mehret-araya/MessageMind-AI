@@ -30,7 +30,7 @@ class Settings(BaseSettings):
 
     @field_validator("google_oauth_redirect_uri")
     @classmethod
-    def validate_google_ooauth_redirect_uri(cls, value: str) -> str:
+    def validate_google_oauth_redirect_uri(cls, value: str) -> str:
         try:
             parsed = urlsplit(value)
         except ValueError as exc:
