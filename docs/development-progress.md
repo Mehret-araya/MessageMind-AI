@@ -1,0 +1,69 @@
+# MessageMind AI — Development Progress
+
+**Audit date:** December 1, 2026  
+**Authoritative plan:** [Project roadmap](01-project-roadmap.md), [requirements](02-requirements.md), [architecture](05-architecture.md), and accepted decision records in `decisions/`.
+
+This status reflects verified implementation, not documentation claims alone. The migration was not executed during this audit.
+
+## Phase Status
+
+| Phase | Status | Evidence | Remaining work |
+|---|---|---|---|
+| 0 — Definitions, policy, and OAuth | Partial | Label/state definitions and seven decisions are documented. OAuth is explicitly outstanding in the roadmap and decision log. | Human Google Cloud setup, read-only OAuth authorization and refresh/revocation verification; review and document any proposed external provider before approval. |
+| 1 — Gmail synchronization and database | Partial | Docker Compose PostgreSQL is reachable; the existing schema, 11 public tables, 10 named application indexes, and pgvector were verified read-only. Async SQLAlchemy configuration and a `SELECT 1` health endpoint are implemented and live-checked. | Gmail account authorization, backfill, history polling, daily reconciliation, message persistence, monitoring, and recovery are not implemented. |
+| 2 — Evaluation datasets | Not Started | No evaluation files or datasets are present. | Create development and frozen evaluation datasets, labeling instructions, and acceptance metrics. |
+| 3 — Rules + LLM | Blocked | No rules or AI processing code exists. No external provider is approved; the API budget remains $0. | Complete prerequisite phases; implement rules and a provider-independent structured-output interface. Do not incur charges or send email to an unapproved provider. |
+| 4 — State model and dashboard | Blocked | No state engine, API resources, or frontend files exist. | Complete prerequisites; implement state transitions, urgency calculations, corrections, dashboard, and daily review. |
+| 5 — Personalization | Blocked | No embedding column or personalization code exists. pgvector is enabled in the database. | Complete prerequisite phases; evaluate local embeddings and retrieval without sending embeddings externally. |
+| 6 — Telegram policy review | Not Started | Telegram integration is excluded from v1. | Perform a separate policy review only; do not implement Telegram integration. |
+
+## Functional Requirements
+
+| Requirement | Status | Relevant files | Evidence | Remaining work |
+|---|---|---|---|---|
+| FR-01 Gmail authentication | Blocked | `docs/01-project-roadmap.md`, `docs/decisions/000-phase0-decision-log.md` | The documents state OAuth is incomplete. No OAuth implementation or credentials are present in tracked application code. | User must create/configure the Google Cloud project and OAuth client, authorize the app, and verify refresh/revocation. Implement only `gmail.readonly`. |
+| FR-02 Email synchronization | Blocked | `docs/decisions/003-gmail-backfill.md`, `database/migrations/001_initial_schema.sql` | The schema has Gmail sync state; no Gmail API or sync code exists. | After OAuth, implement the 90-day backfill, History API polling, and daily reconciliation. |
+| FR-03 Message storage | Partial | `database/migrations/001_initial_schema.sql` | `gmail_accounts`, `gmail_threads`, and `gmail_messages` exist in the live database. | Add application-level persistence, models/repositories, and synchronization transactions. |
+| FR-04 Message classification | Not Started | `docs/03-label-guide.md`, `database/migrations/001_initial_schema.sql` | Labels and analysis storage are defined; no classifier exists. | Implement after datasets and provider/privacy gates. |
+| FR-05 Intent detection | Not Started | `docs/03-label-guide.md`, `docs/04-data-dictionary.md` | Response values are defined in documentation and schema; no extraction code exists. | Implement evidence-based action/response detection and review handling. |
+| FR-06 Deadline extraction | Not Started | `docs/04-data-dictionary.md`, `database/migrations/001_initial_schema.sql` | Deadline types and evidence columns are defined; no extraction or validation code exists. | Extract dates with evidence, preserve source message/text, and reject invented deadlines. |
+| FR-07 Dynamic priority | Not Started | `docs/03-label-guide.md`, `docs/04-data-dictionary.md` | Rules are documented; no priority engine exists. | Implement and test recalculation as deadlines or action state change. |
+| FR-08 Message dashboard | Not Started | `docs/02-requirements.md` | No frontend files or dashboard API exist. | Build the React + TypeScript dashboard after backend state/API work. |
+| FR-09 Reply detection | Not Started | `docs/decisions/006-gmail-aliases.md`, `database/migrations/001_initial_schema.sql` | Primary-address policy and sent-message storage fields are documented; no detection code exists. | Implement thread-based reply detection after OAuth and sync. |
+| FR-10 Manual completion | Partial | `database/migrations/001_initial_schema.sql` | Action states include `Done` and `Open`; no endpoint or UI exists. | Add safe state-change API, audit/correction handling, and UI controls. |
+| FR-11 Personalization | Partial | `database/migrations/001_initial_schema.sql`, `docs/decisions/007-data-retention.md` | A corrections table and local-retention policy exist; there is no embedding storage or retrieval implementation. | Build and evaluate local-only personalization in Phase 5. |
+| FR-12 Monitoring | Partial | `backend/app/main.py`, `database/migrations/001_initial_schema.sql` | The database health endpoint works; schema contains error and AI usage tables. | Add safe sync/job/error/cost reporting and runtime budget enforcement; never log secrets or message bodies. |
+
+## Non-Functional Requirements
+
+| Requirement | Status | Relevant files | Evidence | Remaining work |
+|---|---|---|---|---|
+| NFR-01 Security | Partial | `.gitignore`, `backend/app/config.py`, `backend/app/main.py`, `backend/tests/test_database.py`, `docs/05-architecture.md` | `.env` is ignored; the database password uses `SecretStr`; tests verify password masking and sanitized database errors. | Implement secure OAuth token storage and ensure future logs/errors redact sensitive content. |
+| NFR-02 Privacy | Partial | `docs/decisions/001-ai-provider-strategy.md`, `docs/decisions/002-ai-api-budget.md`, `docs/decisions/007-data-retention.md` | External processing is gated by training/retention review; no provider is approved and no AI submission code exists. | Review any proposed provider and enforce minimum-content/no-credential rules before enabling external processing. |
+| NFR-03 Reliability | Partial | `backend/app/database.py`, `backend/app/main.py`, `database/migrations/001_initial_schema.sql` | Async DB connection and live health check work; schema has sync/job state. | Implement retries, idempotent sync, history-gap recovery, daily reconciliation, and failure monitoring. |
+| NFR-04 Accuracy | Not Started | `docs/03-label-guide.md`, `docs/02-requirements.md` | A label guide exists; there are no evaluation datasets or measured results. | Build frozen datasets and define/run acceptance metrics before enabling classification. |
+| NFR-05 Performance | Not Started | `docs/02-requirements.md` | No dashboard or asynchronous classification pipeline exists. | Ensure stored messages can be displayed independently of classification work. |
+| NFR-06 Maintainability | Partial | `backend/app/config.py`, `backend/app/database.py`, `backend/app/main.py`, `backend/tests/test_database.py` | Configuration, database, and HTTP concerns have separate modules; focused backend tests run with the standard library test runner. | Continue modularizing as real application services are implemented. |
+| NFR-07 Cost control | Partial | `docs/decisions/002-ai-api-budget.md`, `database/migrations/001_initial_schema.sql` | The budget is $0 and an AI usage table exists; no AI request code exists. | Enforce the $0 cap before any provider integration; never enable billing or automatic upgrades. |
+
+## Verified Database and Backend State
+
+- The working tree was clean at the start of this audit; current `HEAD` was `a0b1542`.
+- The root `.env` contains the expected database key names and is ignored by Git. An empty `docs/decisions/.env` is also ignored and is not used by the application. Secret values were not inspected or reported.
+- Docker Compose reports the PostgreSQL container running on port `5432`.
+- `GET /health/database` returned HTTP 200 and executed `SELECT 1`.
+- Read-only PostgreSQL catalog queries confirmed 11 public tables, 10 indexes named with the migration's `idx_` prefix, and the `vector` extension.
+- The initial migration was not rerun. No schema changes were made.
+- Automated database tests now cover environment parsing, URL/password masking, invalid port input, successful `SELECT 1`, and sanitized SQLAlchemy failures.
+- The FastAPI `TestClient` emits a Starlette/httpx deprecation warning in this environment; it did not fail the health check.
+- `README.md` still marks PostgreSQL setup incomplete, although the database and applied schema were verified during this audit. This progress report records the verified status.
+
+## Human and External-Service Gates
+
+1. In Google Cloud Console, create/configure the project, enable Gmail API, use only `gmail.readonly`, and create the OAuth client.
+2. Authorize the app and confirm token refresh and revocation behavior. Do not share or commit OAuth secrets.
+3. Before any external AI use, identify a candidate provider, review its current no-training and retention terms, and record approval. The approved budget remains $0; a provider choice does not authorize paid usage.
+
+## Next Gate
+
+The next project gate is human Google Cloud OAuth setup: create/configure the project, enable Gmail API, configure the consent screen, use only `gmail.readonly`, create local client credentials, authorize the app, and verify token refresh and revocation. Keep credentials out of Git and logs. Do not start Gmail synchronization until authorization is verified. Review and approve any external AI provider separately before sending it email content; no provider is currently approved and the API budget remains $0.
