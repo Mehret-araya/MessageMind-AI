@@ -63,8 +63,9 @@ MessageMind-AI/
 - [x] Development tools checked.
 - [x] Docker Engine verified.
 - [x] Docker Compose configuration created.
-- [ ] Google Cloud OAuth setup.
-- [ ] PostgreSQL database setup.
+- [x] PostgreSQL database setup.
+- [ ] Google Cloud OAuth setup and live authorization verification.
+- [x] Gmail OAuth backend scaffolding and encrypted refresh-token storage.
 - [ ] Gmail synchronization implementation.
 - [ ] AI classification implementation.
 - [ ] Dashboard implementation.
