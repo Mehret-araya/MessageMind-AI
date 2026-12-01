@@ -1,15 +1,15 @@
 # MessageMind AI — Development Progress
 
-**Audit date:** December 1, 2026  
+**Audit date:** December 1, 2026
 **Authoritative plan:** [Project roadmap](01-project-roadmap.md), [requirements](02-requirements.md), [architecture](05-architecture.md), and accepted decision records in `decisions/`.
 
-This status reflects verified implementation, not documentation claims alone. The migration was not executed during this audit.
+This status reflects verified implementation, not documentation claims alone. The initial migration was already applied before this audit; migration `002_oauth_state.sql` was applied during the OAuth implementation checkpoint.
 
 ## Phase Status
 
 | Phase | Status | Evidence | Remaining work |
 |---|---|---|---|
-| 0 — Definitions, policy, and OAuth | Partial | Label/state definitions and seven decisions are documented. OAuth is explicitly outstanding in the roadmap and decision log. | Human Google Cloud setup, read-only OAuth authorization and refresh/revocation verification; review and document any proposed external provider before approval. |
+| 0 — Definitions, policy, and OAuth | Partial | Label/state definitions and seven decisions are documented. OAuth uses cryptographically secure state and browser binding, SHA-256-only state/binding storage, atomic state consumption, exact readonly scope validation, redirect/config validation, single-active-account protection, Fernet refresh-token encryption, and revocation-before-local-disconnect behavior. Migration `003_oauth_browser_binding_and_account_guard.sql` is applied and verified. | Human Google Cloud setup, real read-only OAuth authorization, and refresh/revocation verification with an account; review and document any proposed external provider before approval. |
 | 1 — Gmail synchronization and database | Partial | Docker Compose PostgreSQL is reachable; the existing schema, 11 public tables, 10 named application indexes, and pgvector were verified read-only. Async SQLAlchemy configuration and a `SELECT 1` health endpoint are implemented and live-checked. | Gmail account authorization, backfill, history polling, daily reconciliation, message persistence, monitoring, and recovery are not implemented. |
 | 2 — Evaluation datasets | Not Started | No evaluation files or datasets are present. | Create development and frozen evaluation datasets, labeling instructions, and acceptance metrics. |
 | 3 — Rules + LLM | Blocked | No rules or AI processing code exists. No external provider is approved; the API budget remains $0. | Complete prerequisite phases; implement rules and a provider-independent structured-output interface. Do not incur charges or send email to an unapproved provider. |
@@ -21,7 +21,7 @@ This status reflects verified implementation, not documentation claims alone. Th
 
 | Requirement | Status | Relevant files | Evidence | Remaining work |
 |---|---|---|---|---|
-| FR-01 Gmail authentication | Blocked | `docs/01-project-roadmap.md`, `docs/decisions/000-phase0-decision-log.md` | The documents state OAuth is incomplete. No OAuth implementation or credentials are present in tracked application code. | User must create/configure the Google Cloud project and OAuth client, authorize the app, and verify refresh/revocation. Implement only `gmail.readonly`. |
+| FR-01 Gmail authentication | Partial | `backend/app/oauth.py`, `backend/app/main.py`, `database/migrations/002_oauth_state.sql`, `database/migrations/003_oauth_browser_binding_and_account_guard.sql` | OAuth start/callback/revoke endpoints, browser-bound single-use state expiry, exact `gmail.readonly` scope enforcement, redirect verification, primary-address enforcement, refresh/revoke support, and Fernet refresh-token encryption are implemented. The live Google authorization result is not configured. | User must create/configure the Google Cloud project and OAuth client, set local credentials, authorize the app, and verify refresh/revocation. |
 | FR-02 Email synchronization | Blocked | `docs/decisions/003-gmail-backfill.md`, `database/migrations/001_initial_schema.sql` | The schema has Gmail sync state; no Gmail API or sync code exists. | After OAuth, implement the 90-day backfill, History API polling, and daily reconciliation. |
 | FR-03 Message storage | Partial | `database/migrations/001_initial_schema.sql` | `gmail_accounts`, `gmail_threads`, and `gmail_messages` exist in the live database. | Add application-level persistence, models/repositories, and synchronization transactions. |
 | FR-04 Message classification | Not Started | `docs/03-label-guide.md`, `database/migrations/001_initial_schema.sql` | Labels and analysis storage are defined; no classifier exists. | Implement after datasets and provider/privacy gates. |
@@ -55,6 +55,10 @@ This status reflects verified implementation, not documentation claims alone. Th
 - Read-only PostgreSQL catalog queries confirmed 11 public tables, 10 indexes named with the migration's `idx_` prefix, and the `vector` extension.
 - The initial migration was not rerun. No schema changes were made.
 - Automated database tests now cover environment parsing, URL/password masking, invalid port input, successful `SELECT 1`, and sanitized SQLAlchemy failures.
+- OAuth tests cover refresh-token encryption, tamper rejection, readonly scope URL generation, CSRF state generation, and migration shape.
+- The complete backend unittest suite contains 35 tests and passes. Coverage includes missing/malformed/expired/reused/mismatched OAuth state, browser binding, authorization denial, exact scopes, redirect/config validation, primary-account concurrency rules, refresh/revoke failures, and database failures.
+- Migration `002_oauth_state.sql` was applied to the live Docker PostgreSQL database and `oauth_authorization_states` was verified in the public schema.
+- Migration `003_oauth_browser_binding_and_account_guard.sql` was applied and live-checked. It adds `browser_binding_hash`, callback indexing, and a unique partial index allowing only one active Gmail account.
 - The FastAPI `TestClient` emits a Starlette/httpx deprecation warning in this environment; it did not fail the health check.
 - `README.md` still marks PostgreSQL setup incomplete, although the database and applied schema were verified during this audit. This progress report records the verified status.
 
@@ -66,4 +70,22 @@ This status reflects verified implementation, not documentation claims alone. Th
 
 ## Next Gate
 
-The next project gate is human Google Cloud OAuth setup: create/configure the project, enable Gmail API, configure the consent screen, use only `gmail.readonly`, create local client credentials, authorize the app, and verify token refresh and revocation. Keep credentials out of Git and logs. Do not start Gmail synchronization until authorization is verified. Review and approve any external AI provider separately before sending it email content; no provider is currently approved and the API budget remains $0.
+The next project gate is human Google Cloud OAuth setup.
+
+1. In Google Cloud Console, create or select a project and enable the **Gmail API**.
+2. Configure the OAuth consent screen for one external test user if required by Google.
+3. Add no Gmail scope manually except `https://www.googleapis.com/auth/gmail.readonly`.
+4. Create a **Web application** OAuth client.
+5. Add `http://127.0.0.1:8000/oauth/google/callback` as an authorized redirect URI.
+6. Add these values to the root `.env` locally only:
+   - `GOOGLE_OAUTH_CLIENT_ID`
+   - `GOOGLE_OAUTH_CLIENT_SECRET`
+   - `GOOGLE_OAUTH_REDIRECT_URI=http://127.0.0.1:8000/oauth/google/callback`
+   - `OAUTH_TOKEN_ENCRYPTION_KEY`
+7. Generate a Fernet key locally with:
+   `C:\Users\hp\Desktop\MessageMind-AI\backend\.venv\Scripts\python.exe -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`
+8. Keep `.env`, client secrets, and generated tokens out of Git and chat.
+9. Apply migrations, start the backend, call `POST /oauth/google/start`, open the returned URL, and verify the callback.
+10. Call `POST /oauth/google/revoke` once, then reconnect and confirm that a second authorization uses the same primary Gmail address.
+
+The migration and OAuth implementation have been verified locally. Real Google authorization, refresh, and revocation are not verified until you complete these steps. Do not start Gmail synchronization or external AI processing until this gate is passed. A provider for AI remains separately unapproved and the API budget remains $0.
