@@ -9,8 +9,8 @@ This status reflects verified implementation, not documentation claims alone. Th
 
 | Phase | Status | Evidence | Remaining work |
 |---|---|---|---|
-| 0 — Definitions, policy, and OAuth | Partial | Label/state definitions and seven decisions are documented. OAuth uses cryptographically secure state and browser binding, SHA-256-only state/binding storage, atomic state consumption, exact readonly scope validation, redirect/config validation, single-active-account protection, Fernet refresh-token encryption, and revocation-before-local-disconnect behavior. Missing OAuth configuration is reported using variable names only. Revocation network I/O is outside database transactions. Migrations `003` and `004` are applied and verified. | Add local Google Cloud client credentials and a generated Fernet key to the root `.env`, then perform real readonly authorization, refresh, revocation, and reconnect verification; review and document any proposed external AI provider before approval. |
-| 1 — Gmail synchronization and database | Partial | Docker Compose PostgreSQL is reachable; the existing schema, 11 public tables, 10 named application indexes, and pgvector were verified read-only. Async SQLAlchemy configuration and a `SELECT 1` health endpoint are implemented and live-checked. | Gmail account authorization, backfill, history polling, daily reconciliation, message persistence, monitoring, and recovery are not implemented. |
+| 0 — Definitions, policy, and OAuth | Partial | Label/state definitions and seven decisions are documented. OAuth uses cryptographically secure state and browser binding, SHA-256-only state/binding storage, atomic state consumption, exact readonly scope validation, redirect/config validation, single-active-account protection, Fernet refresh-token encryption, and revocation-before-local-disconnect behavior. Browser OAuth start now sets a host-only, HttpOnly, SameSite=Lax cookie for the 10-minute state lifetime and redirects in that same browser; HTTPS redirects set Secure, while start requests on a different host or scheme are rejected. Callback failures now log only a fixed failure stage and exception type. The user reports the prior Google flow reached the callback but failed browser-binding validation; live success remains unverified. Migrations `003` and `004` are applied and verified. | Retry from the same browser using the new direct-start route, inspect sanitized callback diagnostics if it fails, then verify authorization, refresh, revocation, and reconnect. Review/document any proposed external AI provider before approval. |
+| 1 — Gmail synchronization and database | Partial | The existing schema, 11 public tables, 10 named application indexes, and pgvector were verified read-only in a previous database session. Async SQLAlchemy configuration and a `SELECT 1` health endpoint were previously live-checked; database availability was not rechecked during this OAuth configuration correction. | Verify local PostgreSQL availability, then implement Gmail account synchronization, 90-day backfill, history polling, daily reconciliation, message persistence, monitoring, and recovery after OAuth is verified. |
 | 2 — Evaluation datasets | Not Started | No evaluation files or datasets are present. | Create development and frozen evaluation datasets, labeling instructions, and acceptance metrics. |
 | 3 — Rules + LLM | Blocked | No rules or AI processing code exists. No external provider is approved; the API budget remains $0. | Complete prerequisite phases; implement rules and a provider-independent structured-output interface. Do not incur charges or send email to an unapproved provider. |
 | 4 — State model and dashboard | Blocked | No state engine, API resources, or frontend files exist. | Complete prerequisites; implement state transitions, urgency calculations, corrections, dashboard, and daily review. |
@@ -21,8 +21,10 @@ This status reflects verified implementation, not documentation claims alone. Th
 
 - [x] Approved labels, state dimensions, and seven project decisions documented.
 - [x] Readonly OAuth implementation, browser-bound state, encrypted token storage, and secure callback/access-log handling implemented.
+- [x] OAuth start uses a same-browser redirect flow with a short-lived binding cookie and callback-origin checks.
 - [x] OAuth configuration errors identify missing environment variable names without exposing values.
-- [ ] Add Google Cloud OAuth client settings to the root `.env` and perform real authorization, refresh, revocation, and reconnect verification.
+- [x] Align the mismatched root OAuth client ID with the backend config without changing the client secret or redirect URI; locally validate settings and the readonly authorization request.
+- [ ] Retry OAuth using the same-browser start flow, then verify live authorization, refresh, revocation, and reconnect.
 - [ ] Complete Phase 1 Gmail synchronization and persistence after OAuth is verified.
 - [ ] Complete evaluation datasets, AI classification, state/dashboard, and personalization phases.
 - [ ] Complete the separate Telegram policy review; do not implement Telegram in v1.
@@ -31,7 +33,7 @@ This status reflects verified implementation, not documentation claims alone. Th
 
 | Requirement | Status | Relevant files | Evidence | Remaining work |
 |---|---|---|---|---|
-| FR-01 Gmail authentication | Partial | `backend/app/oauth.py`, `backend/app/main.py`, `database/migrations/002_oauth_state.sql`, `database/migrations/003_oauth_browser_binding_and_account_guard.sql`, `database/migrations/004_oauth_binding_not_null.sql` | OAuth start/callback/revoke endpoints, browser-bound single-use state expiry, exact `gmail.readonly` scope enforcement, redirect verification, primary-address enforcement, refresh/revoke support, Fernet refresh-token encryption, and network-only revocation outside database transactions are implemented. `/oauth/google/start` returns only missing environment variable names when configuration is incomplete. Google credentials and live authorization are not configured. | User must create/configure the Google Cloud project and OAuth client; set `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `GOOGLE_OAUTH_REDIRECT_URI`, and a generated `OAUTH_TOKEN_ENCRYPTION_KEY` in root `.env`; authorize the app and verify refresh/revocation. |
+| FR-01 Gmail authentication | Partial | `backend/app/oauth.py`, `backend/app/main.py`, `database/migrations/002_oauth_state.sql`, `database/migrations/003_oauth_browser_binding_and_account_guard.sql`, `database/migrations/004_oauth_binding_not_null.sql` | OAuth start/callback/revoke endpoints, same-browser cookie binding, server-side state expiry, exact `gmail.readonly` scope enforcement, redirect verification, primary-address enforcement, refresh/revoke support, Fernet refresh-token encryption, and network-only revocation outside database transactions are implemented. Callback errors distinguish code exchange, missing refresh token, and Gmail profile verification in server logs without logging exception messages or OAuth credentials. Live authorization and token lifecycle remain unverified. | Start from the configured callback origin in one browser, confirm the callback binding succeeds, inspect only stage/type diagnostics if exchange fails, then test token refresh/revocation/reconnect. |
 | FR-02 Email synchronization | Blocked | `docs/decisions/003-gmail-backfill.md`, `database/migrations/001_initial_schema.sql` | The schema has Gmail sync state; no Gmail API or sync code exists. | After OAuth, implement the 90-day backfill, History API polling, and daily reconciliation. |
 | FR-03 Message storage | Partial | `database/migrations/001_initial_schema.sql` | `gmail_accounts`, `gmail_threads`, and `gmail_messages` exist in the live database. | Add application-level persistence, models/repositories, and synchronization transactions. |
 | FR-04 Message classification | Not Started | `docs/03-label-guide.md`, `database/migrations/001_initial_schema.sql` | Labels and analysis storage are defined; no classifier exists. | Implement after datasets and provider/privacy gates. |
@@ -58,16 +60,16 @@ This status reflects verified implementation, not documentation claims alone. Th
 
 ## Verified Database and Backend State
 
-- At this audit, `HEAD` was `cbbb060`; there were no tracked worktree changes. The unrelated untracked `web-group/` directory remains untouched.
-- Root `.env` key-name inspection (values withheld) found `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `OAUTH_TOKEN_ENCRYPTION_KEY` missing. This is the verified cause of the `oauth_not_configured` response. No `.env` values were read into output or changed.
-- The root `.env` contains the expected database key names and is ignored by Git. An empty `docs/decisions/.env` is also ignored and is not used by the application. Secret values were not inspected or reported.
-- Docker Compose reports the PostgreSQL container running on port `5432`.
-- `GET /health/database` returned HTTP 200 and executed `SELECT 1`.
-- Read-only PostgreSQL catalog queries confirmed 11 public tables, 10 indexes named with the migration's `idx_` prefix, and the `vector` extension.
-- The initial migration was not rerun. No schema changes were made.
+- At this audit, `HEAD` was `760d20c`; tracked source changes were not present at the start. The user-owned `web-group/` directory was not read or modified.
+- Root and backend `.env` files were inspected without printing values. The client IDs differed; the client secret and redirect URI matched. The root client ID was updated from the backend config; no secret or redirect value was changed. Both files remain ignored by Git.
+- The backend loads the project-root `.env`, has no process-environment overrides for OAuth settings, and constructs authorization requests with the configured client ID, exactly `gmail.readonly`, and the configured redirect URI. Google-side client validity and live authorization were not verified.
+- At the previous audit, Docker Desktop’s Linux engine was unavailable. The root `POSTGRES_PASSWORD` was configured with a placeholder and was not changed. No Docker service was started and no database migration or volume operation was performed during that audit.
+- A previous audit's `GET /health/database` returned HTTP 200 and executed `SELECT 1`; database availability was not checked during this OAuth client correction.
+- Previous read-only PostgreSQL catalog queries confirmed 11 public tables, 10 indexes named with the migration's `idx_` prefix, and the `vector` extension.
+- No migration was rerun and no database schema or volume was changed during this audit.
 - Automated database tests now cover environment parsing, URL/password masking, invalid port input, successful `SELECT 1`, and sanitized SQLAlchemy failures.
-- OAuth tests cover refresh-token encryption, tamper rejection, readonly scope URL generation, CSRF state generation, and migration shape.
-- The complete backend unittest suite currently contains 47 tests and passes. Coverage includes missing/malformed/expired/reused/mismatched OAuth state, browser binding, authorization denial, exact scopes, redirect/config validation, primary-account concurrency rules, refresh/revoke failures, revocation transaction boundaries, and database failures.
+- OAuth tests cover refresh-token encryption, tamper rejection, readonly scope URL generation, CSRF state generation, same-browser cookie binding, stage-specific callback diagnostics, missing/invalid/expired state, origin mismatch rejection, and migration shape.
+- The complete backend unittest suite contains 58 tests and passes. Coverage includes missing/malformed/expired/reused/mismatched OAuth state, same-browser cookie binding, stage-specific callback failures, authorization denial, exact scopes, redirect/config validation, primary-account concurrency rules, refresh/revoke failures, revocation transaction boundaries, and database failures. Live OAuth authorization is not represented by these automated tests.
 - Migration `002_oauth_state.sql` was applied to the live Docker PostgreSQL database and `oauth_authorization_states` was verified in the public schema.
 - Migration `003_oauth_browser_binding_and_account_guard.sql` was applied and live-checked. It adds `browser_binding_hash`, callback indexing, and a unique partial index allowing only one active Gmail account.
 - Migration `004_oauth_binding_not_null.sql` was applied and live-checked. It invalidates binding-less legacy state rows and enforces a non-null 64-character hexadecimal browser-binding hash.
@@ -89,15 +91,12 @@ The next project gate is human Google Cloud OAuth setup.
 3. Add no Gmail scope manually except `https://www.googleapis.com/auth/gmail.readonly`.
 4. Create a **Web application** OAuth client.
 5. Add `http://127.0.0.1:8000/oauth/google/callback` as an authorized redirect URI.
-6. Add these values to the root `.env` locally only:
-   - `GOOGLE_OAUTH_CLIENT_ID`
-   - `GOOGLE_OAUTH_CLIENT_SECRET`
-   - `GOOGLE_OAUTH_REDIRECT_URI=http://127.0.0.1:8000/oauth/google/callback`
-   - `OAUTH_TOKEN_ENCRYPTION_KEY`
+6. Compare the root `.env` client ID and its paired secret locally with the same Web OAuth client in Google Cloud Console; do not share either value. Confirm the exact authorized redirect URI is `http://127.0.0.1:8000/oauth/google/callback`.
 7. Generate a Fernet key locally with:
    `C:\Users\hp\Desktop\MessageMind-AI\backend\.venv\Scripts\python.exe -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`
 8. Keep `.env`, client secrets, and generated tokens out of Git and chat.
-9. Apply migrations, start the backend, call `POST /oauth/google/start`, open the returned URL, and verify the callback.
-10. Call `POST /oauth/google/revoke` once, then reconnect and confirm that a second authorization uses the same primary Gmail address.
+9. Ensure PostgreSQL is reachable and verify `/health/database`; do not rerun already-applied migrations.
+10. Start the backend, then in the browser that will complete authorization navigate directly to `http://127.0.0.1:8000/oauth/google/start` (or the configured callback origin with `/oauth/google/start`). The route sets the browser-bound cookie and redirects to Google. Do not start through PowerShell or another HTTP client and open its authorization URL in a separate browser.
+11. Verify token refresh and `POST /oauth/google/revoke`, then reconnect and confirm the same primary Gmail address.
 
 The migration and OAuth implementation have been verified locally. Real Google authorization, refresh, and revocation are not verified until you complete these steps. Do not start Gmail synchronization or external AI processing until this gate is passed. A provider for AI remains separately unapproved and the API budget remains $0.
