@@ -11,3 +11,4 @@ google-auth-oauthlib
 cryptography
 oauthlib
 requests
+tzdata
