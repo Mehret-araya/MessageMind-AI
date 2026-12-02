@@ -20,6 +20,7 @@ from .oauth import (
     encrypt_refresh_token,
     exchange_authorization_code,
     gmail_primary_address,
+    missing_oauth_settings,
     revoke_credentials,
     validate_authorization_code,
     validate_authorization_state,
@@ -88,7 +89,10 @@ async def start_google_oauth():
     except OAuthConfigurationError:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"status": "oauth_not_configured"},
+            detail={
+                "status": "oauth_not_configured",
+                "missing_settings": list(missing_oauth_settings()),
+            },
         ) from None
 
     async for session in get_session():
