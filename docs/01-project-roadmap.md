@@ -15,7 +15,7 @@ Build a personal, read-only Gmail assistant that synchronizes recent email, iden
 | 0 — Definitions, policy, and OAuth | Settle project rules, privacy requirements, and verified Gmail authorization. | In progress; OAuth and privacy review remain. |
 | 1 — Gmail synchronization and database | Connect Gmail read-only, store messages, and synchronize reliably. | Not started; initial database and backend scaffolding exist. |
 | 2 — Evaluation datasets | Create and label development and frozen evaluation datasets. | Not started. |
-| 3 — Rules + LLM | Implement and evaluate classification behind a provider-independent interface. | Not started. |
+| 3 — Rules + LLM | Implement and evaluate classification behind a provider-independent interface. | Partial implementation; frozen-data evaluation and runtime integration remain blocked on prerequisites. |
 | 4 — State model and dashboard | Build the urgency engine and React interface. | Not started. |
 | 5 — Personalization | Evaluate retrieval-based personalization using local embeddings. | Not started. |
 
@@ -53,8 +53,10 @@ Phase 0 is complete only after the privacy review is documented and read-only Gm
 
 - Initial PostgreSQL schema and Docker Compose configuration exist.
 - A minimal FastAPI application and its dependencies exist.
-- Gmail OAuth, Gmail synchronization, AI classification, and the dashboard have not been implemented.
+- Gmail OAuth code exists, but live Google authorization, refresh, and revocation remain unverified.
+- Gmail synchronization and the dashboard have not been implemented.
+- Phase 3 includes a FastAPI-lifespan PostgreSQL worker, idempotent enqueue/persistence helpers, retry/recovery handling, deterministic fallback, and a local-only model adapter/evaluator. Migration 005 remains unapplied; no frozen datasets or local model weights are available, so no project evaluation results exist. See [Phase 3 notes](phase-3-classification.md) and [development progress](development-progress.md).
 
 ## Next Step
 
-Complete the remaining Phase 0 privacy and OAuth checks. Continue to Phase 1 only after the read-only authorization flow has been verified. Never commit OAuth credentials or tokens.
+Complete the remaining Phase 0 privacy and OAuth checks. Continue to Phase 1 only after the read-only authorization flow has been verified. Phase 3 code is an unbenchmarked partial implementation; do not enable real-message classification before Phase 2 dataset review, evaluation, and required database/worker integration. Never commit OAuth credentials or tokens.
