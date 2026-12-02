@@ -193,10 +193,47 @@ class OAuthConfigurationTests(unittest.TestCase):
 
     def test_missing_oauth_configuration_has_safe_start_response(self):
         client = TestClient(main.app)
-        with patch.object(oauth.settings, "google_oauth_client_id", None):
+        with patch.multiple(
+            oauth.settings,
+            google_oauth_client_id=None,
+            google_oauth_client_secret=None,
+            oauth_token_encryption_key=None,
+        ):
             response = client.post("/oauth/google/start")
         self.assertEqual(response.status_code, 503)
-        self.assertNotIn("secret", response.text.lower())
+        self.assertEqual(
+            response.json(),
+            {
+                "detail": {
+                    "status": "oauth_not_configured",
+                    "missing_settings": [
+                        "GOOGLE_OAUTH_CLIENT_ID",
+                        "GOOGLE_OAUTH_CLIENT_SECRET",
+                        "OAUTH_TOKEN_ENCRYPTION_KEY",
+                    ],
+                }
+            },
+        )
+        self.assertNotIn(TEST_DATABASE_ENV["GOOGLE_OAUTH_CLIENT_SECRET"], response.text)
+        self.assertNotIn(TEST_DATABASE_ENV["OAUTH_TOKEN_ENCRYPTION_KEY"], response.text)
+
+    def test_blank_oauth_configuration_is_reported_as_missing(self):
+        with patch.multiple(
+            oauth.settings,
+            google_oauth_client_id=" ",
+            google_oauth_client_secret=SecretStr(" "),
+            oauth_token_encryption_key=SecretStr(" "),
+        ):
+            self.assertEqual(
+                oauth.missing_oauth_settings(),
+                (
+                    "GOOGLE_OAUTH_CLIENT_ID",
+                    "GOOGLE_OAUTH_CLIENT_SECRET",
+                    "OAUTH_TOKEN_ENCRYPTION_KEY",
+                ),
+            )
+            with self.assertRaises(oauth.OAuthConfigurationError):
+                oauth._require_oauth_configuration()
 
 
 class OAuthRouteTests(unittest.TestCase):
