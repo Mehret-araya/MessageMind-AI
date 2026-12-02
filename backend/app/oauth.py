@@ -12,6 +12,7 @@ from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from oauthlib.oauth2 import OAuth2Error
+from pydantic import SecretStr
 import requests
 from requests import RequestException
 
@@ -32,17 +33,34 @@ class OAuthStateError(RuntimeError):
     pass
 
 
-def _require_oauth_configuration() -> tuple[str, str]:
-    if not settings.google_oauth_client_id:
-        raise OAuthConfigurationError("Google OAuth is not configured")
-    if not settings.google_oauth_client_secret:
-        raise OAuthConfigurationError("Google OAuth is not configured")
-    if not settings.oauth_token_encryption_key:
-        raise OAuthConfigurationError("OAuth token encryption is not configured")
-    return (
-        settings.google_oauth_client_id,
-        settings.google_oauth_client_secret.get_secret_value(),
+def _is_configured(value: str | SecretStr | None) -> bool:
+    if isinstance(value, SecretStr):
+        return bool(value.get_secret_value().strip())
+    return bool(value and value.strip())
+
+
+def missing_oauth_settings() -> tuple[str, ...]:
+    required_settings = (
+        ("GOOGLE_OAUTH_CLIENT_ID", settings.google_oauth_client_id),
+        ("GOOGLE_OAUTH_CLIENT_SECRET", settings.google_oauth_client_secret),
+        ("OAUTH_TOKEN_ENCRYPTION_KEY", settings.oauth_token_encryption_key),
     )
+    return tuple(
+        name for name, value in required_settings if not _is_configured(value)
+    )
+
+
+def _require_oauth_configuration() -> tuple[str, str]:
+    client_id = settings.google_oauth_client_id
+    client_secret = settings.google_oauth_client_secret
+    encryption_key = settings.oauth_token_encryption_key
+    if not client_id or not client_id.strip():
+        raise OAuthConfigurationError("Google OAuth is not configured")
+    if client_secret is None or not client_secret.get_secret_value().strip():
+        raise OAuthConfigurationError("Google OAuth is not configured")
+    if encryption_key is None or not encryption_key.get_secret_value().strip():
+        raise OAuthConfigurationError("OAuth token encryption is not configured")
+    return client_id, client_secret.get_secret_value()
 
 
 def token_cipher() -> Fernet:
