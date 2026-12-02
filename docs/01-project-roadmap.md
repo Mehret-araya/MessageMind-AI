@@ -12,7 +12,7 @@ Build a personal, read-only Gmail assistant that synchronizes recent email, iden
 
 | Phase | Goal | Status |
 |---|---|---|
-| 0 — Definitions, policy, and OAuth | Settle project rules, privacy requirements, and verified Gmail authorization. | In progress; OAuth and privacy review remain. |
+| 0 — Definitions, policy, and OAuth | Settle project rules, privacy requirements, and verified Gmail authorization. | In progress; callback, refresh, and revocation have been verified; reconnect and the remaining privacy review are pending. |
 | 1 — Gmail synchronization and database | Connect Gmail read-only, store messages, and synchronize reliably. | Not started; initial database and backend scaffolding exist. |
 | 2 — Evaluation datasets | Create and label development and frozen evaluation datasets. | Not started. |
 | 3 — Rules + LLM | Implement and evaluate classification behind a provider-independent interface. | Partial implementation; frozen-data evaluation and runtime integration remain blocked on prerequisites. |
@@ -44,7 +44,10 @@ An external provider may only be considered after its current data-use, training
 - [ ] Review Google OAuth requirements and identify a provider option whose current privacy terms satisfy the project rules.
 - [ ] Create a Google Cloud project, enable the Gmail API, and configure the OAuth consent screen.
 - [ ] Create local OAuth client credentials; keep credentials and tokens out of source control and logs.
-- [ ] Verify authorization with the read-only Gmail scope, token refresh, and revocation behavior.
+- [x] User confirmed a successful OAuth callback; the backend enforces the `gmail.readonly` scope.
+- [x] Verify token refresh without exposing the stored credential.
+- [x] Verify revocation and local disconnect; account is currently disconnected.
+- [ ] Reconnect and verify the complete read-only flow.
 - [ ] Document the verified OAuth configuration without recording secrets.
 
 Phase 0 is complete only after the privacy review is documented and read-only Gmail authorization, token refresh, and revocation have been verified. Do not start Gmail synchronization or transmit email to an AI provider before these gates are met.
@@ -53,10 +56,10 @@ Phase 0 is complete only after the privacy review is documented and read-only Gm
 
 - Initial PostgreSQL schema and Docker Compose configuration exist.
 - A minimal FastAPI application and its dependencies exist.
-- Gmail OAuth code exists, but live Google authorization, refresh, and revocation remain unverified.
+- User confirmed the OAuth callback succeeded; a safe refresh check and the revocation endpoint both succeeded. Reconnection was reported, but read-only checks still find no active account, so it remains unverified and Phase 0 is incomplete.
 - Gmail synchronization and the dashboard have not been implemented.
 - Phase 3 includes a FastAPI-lifespan PostgreSQL worker, idempotent enqueue/persistence helpers, retry/recovery handling, deterministic fallback, and a local-only model adapter/evaluator. Migration 005 remains unapplied; no frozen datasets or local model weights are available, so no project evaluation results exist. See [Phase 3 notes](phase-3-classification.md) and [development progress](development-progress.md).
 
 ## Next Step
 
-Complete the remaining Phase 0 privacy and OAuth checks. Continue to Phase 1 only after the read-only authorization flow has been verified. Phase 3 code is an unbenchmarked partial implementation; do not enable real-message classification before Phase 2 dataset review, evaluation, and required database/worker integration. Never commit OAuth credentials or tokens.
+Reconnect Gmail and complete the remaining Phase 0 privacy/OAuth checks before starting Phase 1 synchronization. Phase 3 code is an unbenchmarked partial implementation; do not enable real-message classification before Phase 2 dataset review, evaluation, and required database/worker integration. Never commit OAuth credentials or tokens.
