@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import hmac
 import secrets
 import re
 import binascii
@@ -22,6 +24,7 @@ from .config import settings
 GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GMAIL_API_SCOPES = (GMAIL_READONLY_SCOPE,)
 STATE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
+PKCE_VERIFIER_PATTERN = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 OAUTH_COOKIE_NAME = "messagemind_oauth_binding"
 OAUTH_STATE_TTL_SECONDS = 600
 
@@ -116,6 +119,20 @@ def validate_browser_binding(binding: str | None) -> str:
     return hashlib.sha256(binding.encode("ascii")).hexdigest()
 
 
+def derive_pkce_code_verifier(state: str, browser_binding: str) -> str:
+    validate_authorization_state(state)
+    validate_browser_binding(browser_binding)
+    digest = hmac.new(
+        browser_binding.encode("ascii"),
+        state.encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    verifier = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    if not PKCE_VERIFIER_PATTERN.fullmatch(verifier):
+        raise OAuthStateError("OAuth PKCE verifier is malformed")
+    return verifier
+
+
 def validate_authorization_code(code: str | None) -> str:
     if not isinstance(code, str) or not code or len(code) > 4096:
         raise OAuthStateError("Authorization code is missing or malformed")
@@ -140,8 +157,12 @@ def validate_granted_scopes(granted_scopes: object) -> bool:
     return set(scopes) == {GMAIL_READONLY_SCOPE}
 
 
-def authorization_url(state: str) -> str:
+def authorization_url(state: str, code_verifier: str) -> str:
     client_id, client_secret = _require_oauth_configuration()
+    if not isinstance(code_verifier, str) or not PKCE_VERIFIER_PATTERN.fullmatch(
+        code_verifier
+    ):
+        raise OAuthStateError("OAuth PKCE verifier is malformed")
     flow = Flow.from_client_config(
         {
             "web": {
@@ -153,6 +174,8 @@ def authorization_url(state: str) -> str:
         },
         scopes=list(GMAIL_API_SCOPES),
         state=state,
+        code_verifier=code_verifier,
+        autogenerate_code_verifier=False,
     )
     flow.redirect_uri = settings.google_oauth_redirect_uri
     url, _ = flow.authorization_url(
@@ -163,8 +186,12 @@ def authorization_url(state: str) -> str:
     return url
 
 
-def exchange_authorization_code(code: str) -> Credentials:
+def exchange_authorization_code(code: str, code_verifier: str) -> Credentials:
     client_id, client_secret = _require_oauth_configuration()
+    if not isinstance(code_verifier, str) or not PKCE_VERIFIER_PATTERN.fullmatch(
+        code_verifier
+    ):
+        raise OAuthStateError("OAuth PKCE verifier is malformed")
     flow = Flow.from_client_config(
         {
             "web": {
@@ -175,6 +202,8 @@ def exchange_authorization_code(code: str) -> Credentials:
             }
         },
         scopes=list(GMAIL_API_SCOPES),
+        code_verifier=code_verifier,
+        autogenerate_code_verifier=False,
     )
     flow.redirect_uri = settings.google_oauth_redirect_uri
     try:

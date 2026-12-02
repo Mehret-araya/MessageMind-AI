@@ -1,6 +1,7 @@
 import io
 import logging
 import os
+import time
 import unittest
 from http.cookies import SimpleCookie
 from unittest.mock import AsyncMock, Mock, patch
@@ -117,10 +118,85 @@ class OAuthStateTests(unittest.TestCase):
                 oauth.validate_authorization_code(code)
 
     def test_authorization_url_uses_only_gmail_readonly_scope(self):
-        url = oauth.authorization_url("test-state")
+        state, _ = oauth.create_authorization_state()
+        binding, _ = oauth.create_browser_binding()
+        verifier = oauth.derive_pkce_code_verifier(state, binding)
+        url = oauth.authorization_url(state, verifier)
+        query = parse_qs(urlsplit(url).query)
         self.assertIn("gmail.readonly", url)
         self.assertNotIn("gmail.modify", url)
         self.assertNotIn("gmail.compose", url)
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        self.assertEqual(
+            query["code_challenge"],
+            [
+                oauth.base64.urlsafe_b64encode(
+                    oauth.hashlib.sha256(verifier.encode("ascii")).digest()
+                )
+                .rstrip(b"=")
+                .decode("ascii")
+            ],
+        )
+
+    def test_pkce_verifier_is_reproducible_and_bound_to_browser_cookie(self):
+        state, _ = oauth.create_authorization_state()
+        binding, _ = oauth.create_browser_binding()
+        other_binding, _ = oauth.create_browser_binding()
+
+        verifier = oauth.derive_pkce_code_verifier(state, binding)
+
+        self.assertRegex(verifier, oauth.PKCE_VERIFIER_PATTERN)
+        self.assertEqual(
+            verifier,
+            oauth.derive_pkce_code_verifier(state, binding),
+        )
+        self.assertNotEqual(
+            verifier,
+            oauth.derive_pkce_code_verifier(state, other_binding),
+        )
+
+    def test_code_exchange_sends_matching_pkce_verifier_to_google(self):
+        state, _ = oauth.create_authorization_state()
+        binding, _ = oauth.create_browser_binding()
+        verifier = oauth.derive_pkce_code_verifier(state, binding)
+        real_factory = oauth.Flow.from_client_config
+        token_request = {}
+
+        def fake_flow_factory(*args, **kwargs):
+            flow = real_factory(*args, **kwargs)
+
+            def fake_fetch_token(token_uri, **request_parameters):
+                token_request.update(request_parameters)
+                flow.oauth2session.token = {
+                    "access_token": "test-access-token",
+                    "refresh_token": "test-refresh-token",
+                    "scope": oauth.GMAIL_READONLY_SCOPE,
+                    "expires_at": time.time() + 3600,
+                }
+                return flow.oauth2session.token
+
+            flow.oauth2session.fetch_token = fake_fetch_token
+            return flow
+
+        with patch.object(
+            oauth.Flow,
+            "from_client_config",
+            side_effect=fake_flow_factory,
+        ) as flow_factory:
+            credentials = oauth.exchange_authorization_code(
+                "authorization-code",
+                verifier,
+            )
+
+        self.assertEqual(flow_factory.call_args.kwargs["code_verifier"], verifier)
+        self.assertFalse(
+            flow_factory.call_args.kwargs["autogenerate_code_verifier"]
+        )
+        self.assertEqual(token_request["code_verifier"], verifier)
+        self.assertTrue(
+            oauth.validate_granted_scopes(credentials.granted_scopes)
+        )
+        self.assertEqual(credentials.refresh_token, "test-refresh-token")
 
     def test_code_exchange_raises_specific_error_when_refresh_token_is_missing(self):
         credentials = Mock(
@@ -131,7 +207,10 @@ class OAuthStateTests(unittest.TestCase):
 
         with patch.object(oauth.Flow, "from_client_config", return_value=flow):
             with self.assertRaises(oauth.OAuthRefreshTokenMissingError):
-                oauth.exchange_authorization_code("authorization-code")
+                oauth.exchange_authorization_code(
+                    "authorization-code",
+                    "A" * 43,
+                )
 
         flow.fetch_token.assert_called_once_with(code="authorization-code")
 
@@ -400,6 +479,206 @@ class OAuthBrowserFlowTests(unittest.TestCase):
         )
         self.assertEqual(callback_session.commits, 1)
 
+    def test_callback_reuses_browser_derived_pkce_verifier(self):
+        client = TestClient(
+            main.app,
+            base_url="http://127.0.0.1:8000",
+            follow_redirects=False,
+        )
+        start_session = self.Session()
+        callback_session = self.Session({"id": "consumed-state"})
+        sessions = iter((start_session, callback_session))
+
+        async def fake_get_session():
+            yield next(sessions)
+
+        with patch.object(
+            main.settings,
+            "google_oauth_redirect_uri",
+            self.callback_uri,
+        ), patch.object(main.settings, "oauth_cookie_secure", False), patch.object(
+            main,
+            "get_session",
+            fake_get_session,
+        ), patch.object(
+            main,
+            "exchange_authorization_code",
+            side_effect=oauth.OAuthStateError("sensitive exchange detail"),
+        ) as exchange:
+            with self.assertLogs("uvicorn.error", level="WARNING") as log_output:
+                start_response = client.get("/oauth/google/start")
+                start_url = start_response.headers["location"]
+                state = parse_qs(urlsplit(start_url).query)["state"][0]
+                binding = client.cookies.get(oauth.OAUTH_COOKIE_NAME)
+                expected_verifier = oauth.derive_pkce_code_verifier(
+                    state,
+                    binding,
+                )
+                callback_response = client.get(
+                    "/oauth/google/callback",
+                    params={
+                        "state": state,
+                        "code": "authorization-code-sensitive",
+                    },
+                )
+
+        self.assertEqual(
+            exchange.call_args.args,
+            ("authorization-code-sensitive", expected_verifier),
+        )
+        challenge = oauth.base64.urlsafe_b64encode(
+            oauth.hashlib.sha256(expected_verifier.encode("ascii")).digest()
+        ).rstrip(b"=").decode("ascii")
+        self.assertEqual(
+            parse_qs(urlsplit(start_url).query)["code_challenge"],
+            [challenge],
+        )
+        self.assertEqual(callback_response.status_code, 400)
+        self.assertEqual(
+            callback_response.json(),
+            {"detail": {"status": "oauth_exchange_failed"}},
+        )
+        self.assertIn("stage=authorization_code_exchange", log_output.output[0])
+        self.assertNotIn("sensitive exchange detail", log_output.output[0])
+
+    def test_callback_persists_only_encrypted_refresh_token(self):
+        client = TestClient(
+            main.app,
+            base_url="http://127.0.0.1:8000",
+            follow_redirects=False,
+        )
+        start_session = self.Session()
+        consume_session = self.Session({"id": "consumed-state"})
+        refresh_token = "refresh-token-never-store-plaintext"
+        access_token = "access-token-never-log"
+        client_secret = TEST_DATABASE_ENV["GOOGLE_OAUTH_CLIENT_SECRET"]
+        encryption_key = TEST_DATABASE_ENV["OAUTH_TOKEN_ENCRYPTION_KEY"]
+        captured_parameters = []
+
+        class Result:
+            def __init__(self, rows=None, row=None):
+                self.rows = rows or []
+                self.row = row
+
+            def mappings(self):
+                return self
+
+            def all(self):
+                return self.rows
+
+            def first(self):
+                return self.row
+
+        class PersistenceSession:
+            async def execute(inner_self, statement, parameters=None):
+                sql = str(statement)
+                captured_parameters.append((sql, parameters))
+                if "SELECT id, email_address" in sql:
+                    return Result(rows=[])
+                if "INSERT INTO gmail_accounts" in sql:
+                    return Result(row={"id": "primary-account"})
+                return Result()
+
+            async def commit(inner_self):
+                return None
+
+            async def rollback(inner_self):
+                return None
+
+        sessions = iter((start_session, consume_session, PersistenceSession()))
+
+        async def fake_get_session():
+            yield next(sessions)
+
+        credentials = Mock(
+            token=access_token,
+            refresh_token=refresh_token,
+        )
+        log_records = []
+
+        class CaptureHandler(logging.Handler):
+            def emit(self, record):
+                log_records.append(self.format(record))
+
+        error_logger = logging.getLogger("uvicorn.error")
+        access_logger = logging.getLogger("uvicorn.access")
+        handler = CaptureHandler()
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        error_logger.addHandler(handler)
+        access_logger.addHandler(handler)
+        try:
+            with patch.object(
+                main.settings,
+                "google_oauth_redirect_uri",
+                self.callback_uri,
+            ), patch.object(
+                main.settings,
+                "oauth_cookie_secure",
+                False,
+            ), patch.object(
+                main,
+                "get_session",
+                fake_get_session,
+            ), patch.object(
+                main,
+                "exchange_authorization_code",
+                return_value=credentials,
+            ), patch.object(
+                main,
+                "gmail_primary_address",
+                return_value="primary@gmail.com",
+            ):
+                start_response = client.get("/oauth/google/start")
+                state = parse_qs(
+                    urlsplit(start_response.headers["location"]).query
+                )["state"][0]
+                response = client.get(
+                    "/oauth/google/callback",
+                    params={"state": state, "code": "authorization-code"},
+                )
+        finally:
+            error_logger.removeHandler(handler)
+            access_logger.removeHandler(handler)
+
+        self.assertEqual(response.status_code, 200)
+        response_text = response.text
+        self.assertNotIn(refresh_token, response_text)
+        self.assertNotIn(access_token, response_text)
+        self.assertNotIn(client_secret, response_text)
+        self.assertNotIn(encryption_key, response_text)
+
+        account_insert = next(
+            (sql, params)
+            for sql, params in captured_parameters
+            if "INSERT INTO gmail_accounts" in sql
+        )
+        self.assertIn("encrypted_refresh_token", account_insert[0])
+        encrypted_refresh_token = account_insert[1]["refresh_token"]
+        self.assertNotEqual(encrypted_refresh_token, refresh_token)
+        self.assertEqual(
+            Fernet(encryption_key.encode("ascii"))
+            .decrypt(encrypted_refresh_token.encode("ascii"))
+            .decode("utf-8"),
+            refresh_token,
+        )
+        self.assertEqual(
+            oauth.decrypt_refresh_token(encrypted_refresh_token),
+            refresh_token,
+        )
+        with patch.object(
+            oauth.settings,
+            "oauth_token_encryption_key",
+            SecretStr(Fernet.generate_key().decode("ascii")),
+        ):
+            with self.assertRaises(oauth.OAuthStateError):
+                oauth.decrypt_refresh_token(encrypted_refresh_token)
+
+        all_parameters = repr(captured_parameters)
+        all_logs = "\n".join(log_records)
+        for secret in (refresh_token, access_token, client_secret, encryption_key):
+            self.assertNotIn(secret, all_parameters)
+            self.assertNotIn(secret, all_logs)
+
     def test_callback_rejects_missing_binding(self):
         client = TestClient(main.app, base_url="http://127.0.0.1:8000")
         state = oauth.create_authorization_state()[0]
@@ -587,7 +866,7 @@ class OAuthCallbackDiagnosticTests(unittest.TestCase):
         failure = oauth.OAuthStateError("sensitive-exception-detail")
         failure.__cause__ = Timeout("authorization-code-sensitive")
 
-        with self.assertLogs("app.main", level="WARNING") as log_output:
+        with self.assertLogs("uvicorn.error", level="WARNING") as log_output:
             response = self.invoke_callback(exchange_error=failure)
 
         self.assert_safe_failure(
@@ -600,7 +879,7 @@ class OAuthCallbackDiagnosticTests(unittest.TestCase):
     def test_missing_refresh_token_logs_its_own_failure_stage(self):
         credentials = Mock(refresh_token=None)
 
-        with self.assertLogs("app.main", level="WARNING") as log_output:
+        with self.assertLogs("uvicorn.error", level="WARNING") as log_output:
             response = self.invoke_callback(credentials=credentials)
 
         self.assert_safe_failure(
@@ -614,7 +893,7 @@ class OAuthCallbackDiagnosticTests(unittest.TestCase):
         credentials = Mock(refresh_token="refresh-token-sensitive")
         failure = oauth.OAuthStateError("sensitive-profile-detail")
 
-        with self.assertLogs("app.main", level="WARNING") as log_output:
+        with self.assertLogs("uvicorn.error", level="WARNING") as log_output:
             response = self.invoke_callback(
                 credentials=credentials,
                 profile_error=failure,
@@ -976,6 +1255,20 @@ class PrimaryAccountTests(unittest.TestCase):
 
 
 class TokenLifecycleTests(unittest.TestCase):
+    def test_refresh_decrypts_stored_token_before_refresh(self):
+        refresh_token = "stored-refresh-token"
+        encrypted = oauth.encrypt_refresh_token(refresh_token)
+
+        with patch.object(oauth.Credentials, "refresh") as refresh, patch.object(
+            oauth,
+            "Request",
+        ) as request:
+            credentials = oauth.refresh_credentials(encrypted)
+
+        self.assertEqual(credentials.refresh_token, refresh_token)
+        refresh.assert_called_once_with(request.return_value)
+        self.assertEqual(credentials.scopes, [oauth.GMAIL_READONLY_SCOPE])
+
     def test_refresh_failure_is_safe(self):
         from google.oauth2.credentials import Credentials
 

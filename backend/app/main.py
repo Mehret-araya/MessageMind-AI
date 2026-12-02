@@ -21,6 +21,7 @@ from .oauth import (
     authorization_url,
     create_authorization_state,
     create_browser_binding,
+    derive_pkce_code_verifier,
     encrypt_refresh_token,
     exchange_authorization_code,
     gmail_primary_address,
@@ -32,7 +33,7 @@ from .oauth import (
 )
 
 install_uvicorn_access_log_filter()
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 
 app = FastAPI(
     title="MessageMind AI",
@@ -114,7 +115,8 @@ async def start_google_oauth(request: Request):
     try:
         state, state_hash = create_authorization_state()
         binding, binding_hash = create_browser_binding()
-        url = authorization_url(state)
+        code_verifier = derive_pkce_code_verifier(state, binding)
+        url = authorization_url(state, code_verifier)
     except OAuthConfigurationError:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -218,8 +220,11 @@ async def google_oauth_callback(
 ):
     binding = request.cookies.get(OAUTH_COOKIE_NAME)
     try:
+        if not isinstance(state, str) or not isinstance(binding, str):
+            raise OAuthStateError("OAuth state or browser binding is missing")
         state_hash = validate_authorization_state(state)
         binding_hash = validate_browser_binding(binding)
+        code_verifier = derive_pkce_code_verifier(state, binding)
     except OAuthStateError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -260,7 +265,7 @@ async def google_oauth_callback(
 
     try:
         code = validate_authorization_code(code)
-        credentials = exchange_authorization_code(code)
+        credentials = exchange_authorization_code(code, code_verifier)
     except OAuthRefreshTokenMissingError as exc:
         log_oauth_callback_failure("missing_refresh_token", exc)
         raise HTTPException(
