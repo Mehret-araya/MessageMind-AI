@@ -58,7 +58,8 @@ This status reflects verified implementation, not documentation claims alone. Th
 
 ## Verified Database and Backend State
 
-- The working tree was clean at the start of this audit; current `HEAD` was `a0b1542`.
+- At this audit, `HEAD` was `cbbb060`; there were no tracked worktree changes. The unrelated untracked `web-group/` directory remains untouched.
+- Root `.env` key-name inspection (values withheld) found `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `OAUTH_TOKEN_ENCRYPTION_KEY` missing. This is the verified cause of the `oauth_not_configured` response. No `.env` values were read into output or changed.
 - The root `.env` contains the expected database key names and is ignored by Git. An empty `docs/decisions/.env` is also ignored and is not used by the application. Secret values were not inspected or reported.
 - Docker Compose reports the PostgreSQL container running on port `5432`.
 - `GET /health/database` returned HTTP 200 and executed `SELECT 1`.
@@ -66,7 +67,7 @@ This status reflects verified implementation, not documentation claims alone. Th
 - The initial migration was not rerun. No schema changes were made.
 - Automated database tests now cover environment parsing, URL/password masking, invalid port input, successful `SELECT 1`, and sanitized SQLAlchemy failures.
 - OAuth tests cover refresh-token encryption, tamper rejection, readonly scope URL generation, CSRF state generation, and migration shape.
-- The complete backend unittest suite contains 37 tests and passes. Coverage includes missing/malformed/expired/reused/mismatched OAuth state, browser binding, authorization denial, exact scopes, redirect/config validation, primary-account concurrency rules, refresh/revoke failures, revocation transaction boundaries, and database failures.
+- The complete backend unittest suite currently contains 47 tests and passes. Coverage includes missing/malformed/expired/reused/mismatched OAuth state, browser binding, authorization denial, exact scopes, redirect/config validation, primary-account concurrency rules, refresh/revoke failures, revocation transaction boundaries, and database failures.
 - Migration `002_oauth_state.sql` was applied to the live Docker PostgreSQL database and `oauth_authorization_states` was verified in the public schema.
 - Migration `003_oauth_browser_binding_and_account_guard.sql` was applied and live-checked. It adds `browser_binding_hash`, callback indexing, and a unique partial index allowing only one active Gmail account.
 - Migration `004_oauth_binding_not_null.sql` was applied and live-checked. It invalidates binding-less legacy state rows and enforces a non-null 64-character hexadecimal browser-binding hash.
