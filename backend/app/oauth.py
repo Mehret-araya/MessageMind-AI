@@ -23,6 +23,7 @@ GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GMAIL_API_SCOPES = (GMAIL_READONLY_SCOPE,)
 STATE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 OAUTH_COOKIE_NAME = "messagemind_oauth_binding"
+OAUTH_STATE_TTL_SECONDS = 600
 
 
 class OAuthConfigurationError(RuntimeError):
@@ -30,6 +31,10 @@ class OAuthConfigurationError(RuntimeError):
 
 
 class OAuthStateError(RuntimeError):
+    pass
+
+
+class OAuthRefreshTokenMissingError(OAuthStateError):
     pass
 
 
@@ -180,7 +185,7 @@ def exchange_authorization_code(code: str) -> Credentials:
     if not validate_granted_scopes(credentials.granted_scopes):
         raise OAuthStateError("Google granted scopes are missing or unexpected")
     if not credentials.refresh_token:
-        raise OAuthStateError("Google did not return a refresh token")
+        raise OAuthRefreshTokenMissingError("Google did not return a refresh token")
     return credentials
 
 

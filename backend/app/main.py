@@ -1,8 +1,10 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
-import json
+import logging
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import RedirectResponse
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
@@ -12,7 +14,9 @@ from .database import engine, get_session
 from .oauth import (
     GMAIL_READONLY_SCOPE,
     OAUTH_COOKIE_NAME,
+    OAUTH_STATE_TTL_SECONDS,
     OAuthConfigurationError,
+    OAuthRefreshTokenMissingError,
     OAuthStateError,
     authorization_url,
     create_authorization_state,
@@ -28,6 +32,7 @@ from .oauth import (
 )
 
 install_uvicorn_access_log_filter()
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="MessageMind AI",
@@ -39,6 +44,24 @@ app = FastAPI(
 def oauth_cookie_is_secure() -> bool:
     return settings.oauth_cookie_secure or settings.google_oauth_redirect_uri.startswith(
         "https://"
+    )
+
+
+def oauth_start_origin_matches_callback(request: Request) -> bool:
+    callback = urlsplit(settings.google_oauth_redirect_uri)
+    return (
+        request.url.scheme == callback.scheme
+        and request.url.hostname == callback.hostname
+    )
+
+
+def log_oauth_callback_failure(stage: str, exc: Exception) -> None:
+    cause = exc.__cause__
+    exception_type = type(cause if cause is not None else exc).__name__
+    logger.warning(
+        "OAuth callback failed stage=%s exception_type=%s",
+        stage,
+        exception_type,
     )
 
 
@@ -80,8 +103,14 @@ async def database_health_check():
     }
 
 
-@app.post("/oauth/google/start")
-async def start_google_oauth():
+@app.get("/oauth/google/start")
+async def start_google_oauth(request: Request):
+    if not oauth_start_origin_matches_callback(request):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"status": "oauth_start_origin_mismatch"},
+        )
+
     try:
         state, state_hash = create_authorization_state()
         binding, binding_hash = create_browser_binding()
@@ -110,7 +139,8 @@ async def start_google_oauth():
                     "state_hash": state_hash,
                     "binding_hash": binding_hash,
                     "redirect_uri": settings.google_oauth_redirect_uri,
-                    "expires_at": datetime.now(UTC) + timedelta(minutes=10),
+                    "expires_at": datetime.now(UTC)
+                    + timedelta(seconds=OAUTH_STATE_TTL_SECONDS),
                 },
             )
             await session.commit()
@@ -122,9 +152,14 @@ async def start_google_oauth():
             ) from None
         break
 
-    response = Response(
-        content=json.dumps({"authorization_url": url}),
-        media_type="application/json",
+    response = RedirectResponse(
+        url,
+        status_code=status.HTTP_302_FOUND,
+        headers={
+            "Cache-Control": "no-store",
+            "Pragma": "no-cache",
+            "Referrer-Policy": "no-referrer",
+        },
     )
     response.set_cookie(
         key=OAUTH_COOKIE_NAME,
@@ -132,7 +167,8 @@ async def start_google_oauth():
         httponly=True,
         secure=oauth_cookie_is_secure(),
         samesite="lax",
-        max_age=600,
+        max_age=OAUTH_STATE_TTL_SECONDS,
+        path="/",
     )
     return response
 
@@ -225,16 +261,46 @@ async def google_oauth_callback(
     try:
         code = validate_authorization_code(code)
         credentials = exchange_authorization_code(code)
-        email_address = gmail_primary_address(credentials)
-        refresh_token = credentials.refresh_token
-        if not refresh_token:
-            raise OAuthStateError("Google did not return a refresh token")
-        encrypted_refresh_token = encrypt_refresh_token(refresh_token)
-    except OAuthStateError:
+    except OAuthRefreshTokenMissingError as exc:
+        log_oauth_callback_failure("missing_refresh_token", exc)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"status": "oauth_exchange_failed"},
         ) from None
+    except OAuthStateError as exc:
+        log_oauth_callback_failure("authorization_code_exchange", exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"status": "oauth_exchange_failed"},
+        ) from None
+    except OAuthConfigurationError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"status": "oauth_not_configured"},
+        ) from None
+
+    refresh_token = credentials.refresh_token
+    if not refresh_token:
+        log_oauth_callback_failure(
+            "missing_refresh_token",
+            OAuthRefreshTokenMissingError("Google did not return a refresh token"),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"status": "oauth_exchange_failed"},
+        ) from None
+
+    try:
+        email_address = gmail_primary_address(credentials)
+    except OAuthStateError as exc:
+        log_oauth_callback_failure("gmail_profile_verification", exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"status": "oauth_exchange_failed"},
+        ) from None
+
+    try:
+        encrypted_refresh_token = encrypt_refresh_token(refresh_token)
     except OAuthConfigurationError:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

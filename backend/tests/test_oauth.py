@@ -2,7 +2,9 @@ import io
 import logging
 import os
 import unittest
+from http.cookies import SimpleCookie
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
@@ -120,6 +122,19 @@ class OAuthStateTests(unittest.TestCase):
         self.assertNotIn("gmail.modify", url)
         self.assertNotIn("gmail.compose", url)
 
+    def test_code_exchange_raises_specific_error_when_refresh_token_is_missing(self):
+        credentials = Mock(
+            granted_scopes=[oauth.GMAIL_READONLY_SCOPE],
+            refresh_token=None,
+        )
+        flow = Mock(credentials=credentials)
+
+        with patch.object(oauth.Flow, "from_client_config", return_value=flow):
+            with self.assertRaises(oauth.OAuthRefreshTokenMissingError):
+                oauth.exchange_authorization_code("authorization-code")
+
+        flow.fetch_token.assert_called_once_with(code="authorization-code")
+
 
 class ScopeValidationTests(unittest.TestCase):
     def test_exact_gmail_readonly_scope_is_accepted(self):
@@ -192,14 +207,17 @@ class OAuthConfigurationTests(unittest.TestCase):
             )
 
     def test_missing_oauth_configuration_has_safe_start_response(self):
-        client = TestClient(main.app)
+        client = TestClient(
+            main.app,
+            base_url="http://127.0.0.1:8000",
+        )
         with patch.multiple(
             oauth.settings,
             google_oauth_client_id=None,
             google_oauth_client_secret=None,
             oauth_token_encryption_key=None,
         ):
-            response = client.post("/oauth/google/start")
+            response = client.get("/oauth/google/start")
         self.assertEqual(response.status_code, 503)
         self.assertEqual(
             response.json(),
@@ -254,6 +272,360 @@ class OAuthRouteTests(unittest.TestCase):
             params={"state": "malformed", "code": "authorization-code"},
         )
         self.assertEqual(response.status_code, 400)
+
+
+class OAuthBrowserFlowTests(unittest.TestCase):
+    class Result:
+        def __init__(self, row=None):
+            self.row = row
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self.row
+
+    class Session:
+        def __init__(self, row=None):
+            self.result = OAuthBrowserFlowTests.Result(row)
+            self.execute_calls = []
+            self.commits = 0
+            self.rollbacks = 0
+
+        async def execute(self, statement, parameters=None):
+            self.execute_calls.append((str(statement), parameters))
+            return self.result
+
+        async def commit(self):
+            self.commits += 1
+
+        async def rollback(self):
+            self.rollbacks += 1
+
+    callback_uri = "http://127.0.0.1:8000/oauth/google/callback"
+
+    def test_browser_start_sets_short_lived_host_only_binding_and_redirects(self):
+        client = TestClient(
+            main.app,
+            base_url="http://127.0.0.1:8000",
+            follow_redirects=False,
+        )
+        session = self.Session()
+
+        async def fake_get_session():
+            yield session
+
+        with patch.object(
+            main.settings,
+            "google_oauth_redirect_uri",
+            self.callback_uri,
+        ), patch.object(main.settings, "oauth_cookie_secure", False), patch.object(
+            main,
+            "get_session",
+            fake_get_session,
+        ):
+            response = client.get("/oauth/google/start")
+
+        self.assertEqual(response.status_code, 302)
+        location = response.headers["location"]
+        self.assertEqual(urlsplit(location).hostname, "accounts.google.com")
+        query = parse_qs(urlsplit(location).query)
+        state = query["state"][0]
+        self.assertEqual(query["scope"], [oauth.GMAIL_READONLY_SCOPE])
+
+        binding = client.cookies.get(oauth.OAUTH_COOKIE_NAME)
+        self.assertIsNotNone(binding)
+        stored_parameters = session.execute_calls[0][1]
+        self.assertEqual(
+            stored_parameters["state_hash"],
+            oauth.hashlib.sha256(state.encode("ascii")).hexdigest(),
+        )
+        self.assertEqual(
+            stored_parameters["binding_hash"],
+            oauth.hashlib.sha256(binding.encode("ascii")).hexdigest(),
+        )
+
+        cookie = SimpleCookie()
+        cookie.load(response.headers["set-cookie"])
+        binding_cookie = cookie[oauth.OAUTH_COOKIE_NAME]
+        self.assertTrue(binding_cookie["httponly"])
+        self.assertEqual(binding_cookie["samesite"], "lax")
+        self.assertEqual(binding_cookie["max-age"], str(oauth.OAUTH_STATE_TTL_SECONDS))
+        self.assertEqual(binding_cookie["path"], "/")
+        self.assertEqual(binding_cookie["domain"], "")
+        self.assertEqual(binding_cookie["secure"], "")
+        self.assertEqual(response.headers["cache-control"], "no-store")
+
+    def test_callback_accepts_binding_from_same_browser_start(self):
+        client = TestClient(
+            main.app,
+            base_url="http://127.0.0.1:8000",
+            follow_redirects=False,
+        )
+        start_session = self.Session()
+        callback_session = self.Session({"id": "consumed-state"})
+        sessions = iter((start_session, callback_session))
+
+        async def fake_get_session():
+            yield next(sessions)
+
+        with patch.object(
+            main.settings,
+            "google_oauth_redirect_uri",
+            self.callback_uri,
+        ), patch.object(main.settings, "oauth_cookie_secure", False), patch.object(
+            main,
+            "get_session",
+            fake_get_session,
+        ):
+            start_response = client.get("/oauth/google/start")
+            state = parse_qs(
+                urlsplit(start_response.headers["location"]).query
+            )["state"][0]
+            callback_response = client.get(
+                "/oauth/google/callback",
+                params={"state": state, "error": "access_denied"},
+            )
+
+        self.assertEqual(callback_response.status_code, 400)
+        self.assertEqual(
+            callback_response.json(),
+            {"detail": {"status": "authorization_denied"}},
+        )
+        binding = client.cookies.get(oauth.OAUTH_COOKIE_NAME)
+        callback_parameters = callback_session.execute_calls[0][1]
+        self.assertEqual(
+            callback_parameters["binding_hash"],
+            oauth.hashlib.sha256(binding.encode("ascii")).hexdigest(),
+        )
+        self.assertEqual(callback_session.commits, 1)
+
+    def test_callback_rejects_missing_binding(self):
+        client = TestClient(main.app, base_url="http://127.0.0.1:8000")
+        state = oauth.create_authorization_state()[0]
+
+        response = client.get(
+            "/oauth/google/callback",
+            params={"state": state, "error": "access_denied"},
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json(),
+            {"detail": {"status": "invalid_or_missing_oauth_binding"}},
+        )
+
+    def test_callback_rejects_invalid_state_even_with_binding_cookie(self):
+        client = TestClient(main.app, base_url="http://127.0.0.1:8000")
+        binding, _ = oauth.create_browser_binding()
+        client.cookies.set(oauth.OAUTH_COOKIE_NAME, binding)
+
+        response = client.get(
+            "/oauth/google/callback",
+            params={"state": "invalid", "error": "access_denied"},
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json(),
+            {"detail": {"status": "invalid_or_missing_oauth_binding"}},
+        )
+
+    def test_callback_rejects_expired_state_even_when_binding_cookie_remains(self):
+        client = TestClient(
+            main.app,
+            base_url="http://127.0.0.1:8000",
+            follow_redirects=False,
+        )
+        start_session = self.Session()
+        expired_session = self.Session()
+        sessions = iter((start_session, expired_session))
+
+        async def fake_get_session():
+            yield next(sessions)
+
+        with patch.object(
+            main.settings,
+            "google_oauth_redirect_uri",
+            self.callback_uri,
+        ), patch.object(main.settings, "oauth_cookie_secure", False), patch.object(
+            main,
+            "get_session",
+            fake_get_session,
+        ):
+            start_response = client.get("/oauth/google/start")
+            state = parse_qs(
+                urlsplit(start_response.headers["location"]).query
+            )["state"][0]
+            callback_response = client.get(
+                "/oauth/google/callback",
+                params={"state": state, "error": "access_denied"},
+            )
+
+        self.assertEqual(callback_response.status_code, 400)
+        self.assertEqual(
+            callback_response.json(),
+            {"detail": {"status": "invalid_expired_reused_or_mismatched_state"}},
+        )
+        self.assertIn("expires_at > NOW()", expired_session.execute_calls[0][0])
+
+    def test_start_rejects_host_mismatch_to_prevent_cookie_scope_mismatch(self):
+        client = TestClient(
+            main.app,
+            base_url="http://localhost:8000",
+            follow_redirects=False,
+        )
+        with patch.object(
+            main.settings,
+            "google_oauth_redirect_uri",
+            self.callback_uri,
+        ):
+            response = client.get("/oauth/google/start")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json(),
+            {"detail": {"status": "oauth_start_origin_mismatch"}},
+        )
+
+    def test_https_start_marks_binding_cookie_secure(self):
+        callback_uri = "https://127.0.0.1:8000/oauth/google/callback"
+        client = TestClient(
+            main.app,
+            base_url="https://127.0.0.1:8000",
+            follow_redirects=False,
+        )
+        session = self.Session()
+
+        async def fake_get_session():
+            yield session
+
+        with patch.object(
+            main.settings,
+            "google_oauth_redirect_uri",
+            callback_uri,
+        ), patch.object(main.settings, "oauth_cookie_secure", False), patch.object(
+            main,
+            "get_session",
+            fake_get_session,
+        ):
+            response = client.get("/oauth/google/start")
+
+        cookie = SimpleCookie()
+        cookie.load(response.headers["set-cookie"])
+        self.assertTrue(cookie[oauth.OAUTH_COOKIE_NAME]["secure"])
+
+
+class OAuthCallbackDiagnosticTests(unittest.TestCase):
+    callback_uri = "http://127.0.0.1:8000/oauth/google/callback"
+
+    def invoke_callback(
+        self,
+        credentials=None,
+        exchange_error=None,
+        profile_error=None,
+    ):
+        client = TestClient(main.app, base_url="http://127.0.0.1:8000")
+        binding, _ = oauth.create_browser_binding()
+        state, _ = oauth.create_authorization_state()
+        client.cookies.set(oauth.OAUTH_COOKIE_NAME, binding)
+        session = OAuthBrowserFlowTests.Session({"id": "consumed-state"})
+
+        async def fake_get_session():
+            yield session
+
+        exchange_patch = patch.object(
+            main,
+            "exchange_authorization_code",
+            return_value=credentials,
+            side_effect=exchange_error,
+        )
+        profile_patch = patch.object(
+            main,
+            "gmail_primary_address",
+            return_value="user@example.com",
+            side_effect=profile_error,
+        )
+        with patch.object(
+            main.settings,
+            "google_oauth_redirect_uri",
+            self.callback_uri,
+        ), patch.object(
+            main,
+            "get_session",
+            fake_get_session,
+        ), exchange_patch, profile_patch:
+            response = client.get(
+                "/oauth/google/callback",
+                params={
+                    "state": state,
+                    "code": "authorization-code-sensitive",
+                },
+            )
+        return response
+
+    def assert_safe_failure(self, response, log_output, stage, exception_type):
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json(),
+            {"detail": {"status": "oauth_exchange_failed"}},
+        )
+        self.assertEqual(len(log_output.output), 1)
+        log_entry = log_output.output[0]
+        self.assertIn(f"stage={stage}", log_entry)
+        self.assertIn(f"exception_type={exception_type}", log_entry)
+        for sensitive_value in (
+            "authorization-code-sensitive",
+            "sensitive-exception-detail",
+            "sensitive-profile-detail",
+            "refresh-token-sensitive",
+        ):
+            self.assertNotIn(sensitive_value, log_entry)
+            self.assertNotIn(sensitive_value, response.text)
+
+    def test_exchange_failure_logs_only_stage_and_root_exception_type(self):
+        failure = oauth.OAuthStateError("sensitive-exception-detail")
+        failure.__cause__ = Timeout("authorization-code-sensitive")
+
+        with self.assertLogs("app.main", level="WARNING") as log_output:
+            response = self.invoke_callback(exchange_error=failure)
+
+        self.assert_safe_failure(
+            response,
+            log_output,
+            "authorization_code_exchange",
+            "Timeout",
+        )
+
+    def test_missing_refresh_token_logs_its_own_failure_stage(self):
+        credentials = Mock(refresh_token=None)
+
+        with self.assertLogs("app.main", level="WARNING") as log_output:
+            response = self.invoke_callback(credentials=credentials)
+
+        self.assert_safe_failure(
+            response,
+            log_output,
+            "missing_refresh_token",
+            "OAuthRefreshTokenMissingError",
+        )
+
+    def test_gmail_profile_failure_logs_its_own_failure_stage(self):
+        credentials = Mock(refresh_token="refresh-token-sensitive")
+        failure = oauth.OAuthStateError("sensitive-profile-detail")
+
+        with self.assertLogs("app.main", level="WARNING") as log_output:
+            response = self.invoke_callback(
+                credentials=credentials,
+                profile_error=failure,
+            )
+
+        self.assert_safe_failure(
+            response,
+            log_output,
+            "gmail_profile_verification",
+            "OAuthStateError",
+        )
 
 
 class AccessLogRedactionTests(unittest.TestCase):
