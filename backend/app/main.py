@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 import logging
 from urllib.parse import urlsplit
@@ -10,7 +11,8 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from .access_logging import install_uvicorn_access_log_filter
 from .config import settings
-from .database import engine, get_session
+from .database import async_session_factory, engine, get_session
+from .classification_worker import ClassificationWorker
 from .oauth import (
     GMAIL_READONLY_SCOPE,
     OAUTH_COOKIE_NAME,
@@ -35,10 +37,31 @@ from .oauth import (
 install_uvicorn_access_log_filter()
 logger = logging.getLogger("uvicorn.error")
 
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    worker = ClassificationWorker(
+        async_session_factory,
+        model_path=settings.classification_model_path,
+        timezone_name=settings.classification_timezone,
+    )
+    worker_task = asyncio.create_task(worker.run(), name="classification-worker")
+    application.state.classification_worker = worker
+    try:
+        yield
+    finally:
+        worker.stop()
+        try:
+            await worker_task
+        finally:
+            await engine.dispose()
+
+
 app = FastAPI(
     title="MessageMind AI",
     description="A personal AI-powered email triage assistant.",
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 

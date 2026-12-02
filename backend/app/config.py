@@ -1,4 +1,5 @@
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from urllib.parse import urlsplit
 
@@ -27,6 +28,8 @@ class Settings(BaseSettings):
     google_oauth_redirect_uri: str = "http://127.0.0.1:8000/oauth/google/callback"
     oauth_token_encryption_key: SecretStr | None = None
     oauth_cookie_secure: bool = False
+    classification_model_path: Path | None = None
+    classification_timezone: str = "UTC"
 
     @field_validator("google_oauth_redirect_uri")
     @classmethod
@@ -63,6 +66,15 @@ class Settings(BaseSettings):
             Fernet(key.encode("ascii"))
         except (ValueError, UnicodeEncodeError) as exc:
             raise ValueError("OAuth token encryption key must be a valid Fernet key") from exc
+        return value
+
+    @field_validator("classification_timezone")
+    @classmethod
+    def validate_classification_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError("classification timezone must be a valid IANA timezone") from exc
         return value
 
     def database_url(self) -> URL:
