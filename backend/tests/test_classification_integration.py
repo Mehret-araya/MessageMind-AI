@@ -22,6 +22,12 @@ from app.classification_jobs import (
 )
 from app.classification_worker import ClassificationWorker
 from app.database import engine
+from app.gmail_sync import GmailSynchronizer
+from app.gmail_sync_worker import (
+    claim_next_gmail_sync_job,
+    enqueue_due_reconciliations,
+    recover_interrupted_gmail_sync_jobs,
+)
 
 
 class RetryOnceProvider:
@@ -78,6 +84,26 @@ class ClassificationPipelineIntegrationTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _temporary_schema_statements():
         return (
+            """
+            CREATE TEMP TABLE gmail_accounts (
+                id UUID PRIMARY KEY,
+                encrypted_refresh_token TEXT NOT NULL,
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                last_synced_at TIMESTAMPTZ,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TEMP TABLE gmail_sync_state (
+                account_id UUID PRIMARY KEY,
+                history_id TEXT,
+                initial_backfill_completed BOOLEAN NOT NULL DEFAULT FALSE,
+                last_successful_sync_at TIMESTAMPTZ,
+                last_reconciliation_at TIMESTAMPTZ,
+                last_error TEXT,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
             """
             CREATE TEMP TABLE gmail_threads (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -244,6 +270,210 @@ class ClassificationPipelineIntegrationTests(unittest.IsolatedAsyncioTestCase):
         ).mappings().one()
         self.assertEqual(job["status"], "completed")
         self.assertEqual(job["attempts"], 1)
+
+    async def test_gmail_sync_persists_message_and_enqueues_classification(self):
+        account_id = uuid4()
+        await self._query(
+            """
+            INSERT INTO gmail_accounts (id, encrypted_refresh_token)
+            VALUES (:account_id, 'encrypted-test-token')
+            """,
+            {"account_id": account_id},
+        )
+
+        def encoded_body(value):
+            import base64
+
+            return (
+                base64.urlsafe_b64encode(value.encode("utf-8"))
+                .decode("ascii")
+                .rstrip("=")
+            )
+
+        gmail_message = {
+            "id": "gmail-sync-integration-message",
+            "threadId": "gmail-sync-integration-thread",
+            "internalDate": "1796256000000",
+            "labelIds": ["UNREAD"],
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    {"name": "From", "value": "sender@example.test"},
+                    {"name": "To", "value": "user@example.test"},
+                    {"name": "Subject", "value": "Synthetic sync integration"},
+                ],
+                "body": {"data": encoded_body("Synthetic local sync body")},
+            },
+        }
+
+        class FakeRequest:
+            def __init__(self, value):
+                self.value = value
+
+            def execute(self):
+                return self.value
+
+        class FakeMessages:
+            def list(self, **kwargs):
+                return FakeRequest(
+                    {"messages": [{"id": gmail_message["id"]}]}
+                )
+
+            def get(self, **kwargs):
+                return FakeRequest(gmail_message)
+
+        class FakeHistory:
+            def list(self, **kwargs):
+                return FakeRequest({"historyId": "101", "history": []})
+
+        class FakeUsers:
+            def getProfile(self, **kwargs):
+                return FakeRequest({"historyId": "100"})
+
+            def messages(self):
+                return FakeMessages()
+
+            def history(self):
+                return FakeHistory()
+
+        class FakeService:
+            def users(self):
+                return FakeUsers()
+
+        synchronizer = GmailSynchronizer(
+            self.session_factory,
+            service_factory=lambda encrypted: FakeService(),
+        )
+        synced_count = await synchronizer.sync_account(str(account_id))
+
+        self.assertEqual(synced_count, 1)
+        stored_message = (
+            await self._query(
+                """
+                SELECT gmail_message_id, body_text, is_unread
+                FROM gmail_messages
+                WHERE gmail_message_id = :message_id
+                """,
+                {"message_id": gmail_message["id"]},
+            )
+        ).mappings().one()
+        self.assertEqual(
+            stored_message["body_text"],
+            "Synthetic local sync body",
+        )
+        self.assertTrue(stored_message["is_unread"])
+
+        queued_job = (
+            await self._query(
+                """
+                SELECT job_type, payload
+                FROM background_jobs
+                WHERE job_type = 'classification'
+                  AND payload ->> 'message_id' = (
+                      SELECT id::text
+                      FROM gmail_messages
+                      WHERE gmail_message_id = :message_id
+                  )
+                """,
+                {"message_id": gmail_message["id"]},
+            )
+        ).mappings().one()
+        self.assertEqual(queued_job["job_type"], "classification")
+
+        sync_state = (
+            await self._query(
+                """
+                SELECT history_id, initial_backfill_completed,
+                       last_error
+                FROM gmail_sync_state
+                WHERE account_id = :account_id
+                """,
+                {"account_id": account_id},
+            )
+        ).mappings().one()
+        self.assertEqual(sync_state["history_id"], "101")
+        self.assertTrue(sync_state["initial_backfill_completed"])
+        self.assertIsNone(sync_state["last_error"])
+
+    async def test_daily_reconciliation_queue_is_idempotent_and_recovers_stale_jobs(self):
+        account_id = uuid4()
+        await self._query(
+            """
+            INSERT INTO gmail_accounts (id, encrypted_refresh_token)
+            VALUES (:account_id, 'encrypted-test-token')
+            """,
+            {"account_id": account_id},
+        )
+        await self._query(
+            """
+            INSERT INTO gmail_sync_state (
+                account_id, history_id, initial_backfill_completed,
+                last_reconciliation_at
+            )
+            VALUES (
+                :account_id, '100', TRUE, NOW() - INTERVAL '2 days'
+            )
+            """,
+            {"account_id": account_id},
+        )
+
+        async with self.session_factory() as session:
+            enqueued = await enqueue_due_reconciliations(session)
+        async with self.session_factory() as session:
+            duplicate_enqueued = await enqueue_due_reconciliations(session)
+
+        self.assertEqual(enqueued, 1)
+        self.assertEqual(duplicate_enqueued, 0)
+
+        async with self.session_factory() as session:
+            job = await claim_next_gmail_sync_job(session, "sync-integration")
+        self.assertIsNotNone(job)
+        self.assertEqual(job.account_id, str(account_id))
+        self.assertEqual(job.mode, "reconcile")
+
+        await self._query(
+            """
+            UPDATE background_jobs
+            SET locked_at = NOW() - INTERVAL '1 hour'
+            WHERE id = :job_id
+            """,
+            {"job_id": job.job_id},
+        )
+        async with self.session_factory() as session:
+            recovered = await recover_interrupted_gmail_sync_jobs(
+                session,
+                lease_timeout_seconds=60,
+                retry_base_seconds=1,
+            )
+        self.assertEqual(recovered, 1)
+        recovered_job = (
+            await self._query(
+                """
+                SELECT status, locked_at, locked_by, last_error
+                FROM background_jobs
+                WHERE id = :job_id
+                """,
+                {"job_id": job.job_id},
+            )
+        ).mappings().one()
+        self.assertEqual(recovered_job["status"], "pending")
+        self.assertIsNone(recovered_job["locked_at"])
+        self.assertIsNone(recovered_job["locked_by"])
+        self.assertEqual(
+            recovered_job["last_error"],
+            "gmail_sync_worker_interrupted",
+        )
+        await self._query(
+            """
+            UPDATE background_jobs
+            SET status = 'dead_letter'
+            WHERE id = :job_id
+            """,
+            {"job_id": job.job_id},
+        )
+        async with self.session_factory() as session:
+            immediate_retry = await enqueue_due_reconciliations(session)
+        self.assertEqual(immediate_retry, 0)
 
     async def test_resync_prevents_duplicate_active_jobs(self):
         record, message_id, first_job_id = await self._store_message()
