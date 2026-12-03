@@ -76,7 +76,7 @@ export function DashboardPage({
             target="_blank"
             rel="noreferrer"
           >
-            Open Gmail setup
+            Authorize Gmail
             <ArrowUpRight size={16} />
           </a>
           <span className="welcome-footnote">
