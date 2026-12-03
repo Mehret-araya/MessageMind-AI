@@ -1,33 +1,49 @@
-from datetime import UTC, datetime, timedelta
+import os
 import unittest
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
+from cryptography.fernet import Fernet
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.classification import (
-    DeadlineType,
-    EvidenceSpan,
-    ModelClassification,
-    Priority,
-    ProviderTransientError,
-    ResponseRequirement,
-)
-from app.classification_jobs import (
-    SyncedGmailMessage,
-    claim_next_classification_job,
-    persist_synced_gmail_message,
-    recover_interrupted_classification_jobs,
-)
-from app.classification_worker import ClassificationWorker
-from app.database import engine
-from app.gmail_sync import GmailSynchronizer
-from app.gmail_sync_worker import (
-    claim_next_gmail_sync_job,
-    enqueue_due_reconciliations,
-    recover_interrupted_gmail_sync_jobs,
-)
+from postgres_test_support import create_isolated_test_engine
+
+TEST_ENV = {
+    "POSTGRES_DB": "isolated_test_database",
+    "POSTGRES_USER": "isolated_test_user",
+    "POSTGRES_PASSWORD": "isolated_test_password",
+    "POSTGRES_HOST": "127.0.0.1",
+    "POSTGRES_PORT": "1",
+    "GOOGLE_OAUTH_CLIENT_ID": "isolated-test-client",
+    "GOOGLE_OAUTH_CLIENT_SECRET": "isolated-test-secret",
+    "OAUTH_TOKEN_ENCRYPTION_KEY": Fernet.generate_key().decode("ascii"),
+}
+
+with patch.dict(os.environ, TEST_ENV, clear=False):
+    from app.classification import (
+        DeadlineType,
+        EvidenceSpan,
+        ModelClassification,
+        Priority,
+        ProviderTransientError,
+        ResponseRequirement,
+    )
+    from app.classification_jobs import (
+        SyncedGmailMessage,
+        claim_next_classification_job,
+        persist_synced_gmail_message,
+        recover_interrupted_classification_jobs,
+    )
+    from app.classification_worker import ClassificationWorker
+    from app.gmail_sync import GmailSynchronizer
+    from app.gmail_sync_worker import (
+        claim_next_gmail_sync_job,
+        enqueue_due_reconciliations,
+        recover_interrupted_gmail_sync_jobs,
+    )
 
 
 class RetryOnceProvider:
@@ -55,10 +71,16 @@ class AlwaysTransientProvider:
 
 class ClassificationPipelineIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.test_engine = create_isolated_test_engine()
+        if self.test_engine is None:
+            self.skipTest("MESSAGEMIND_TEST_DATABASE_URL is not configured")
         try:
-            self.connection = await engine.connect()
+            self.connection = await self.test_engine.connect()
         except SQLAlchemyError:
-            self.skipTest("PostgreSQL integration database is unavailable")
+            await self.test_engine.dispose()
+            raise RuntimeError(
+                "The configured PostgreSQL test database is unavailable"
+            ) from None
         self.transaction = await self.connection.begin()
         try:
             for statement in self._temporary_schema_statements():
@@ -79,7 +101,8 @@ class ClassificationPipelineIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await self.transaction.rollback()
         if getattr(self, "connection", None) is not None:
             await self.connection.close()
-        await engine.dispose()
+        if getattr(self, "test_engine", None) is not None:
+            await self.test_engine.dispose()
 
     @staticmethod
     def _temporary_schema_statements():
@@ -209,8 +232,9 @@ class ClassificationPipelineIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def _store_message(self, body_text="This synthetic message needs review."):
+        account_id = uuid4()
         record = SyncedGmailMessage(
-            account_id=str(uuid4()),
+            account_id=str(account_id),
             gmail_thread_id=f"thread-{uuid4()}",
             gmail_message_id=f"message-{uuid4()}",
             sender_email="sender@example.test",
@@ -218,6 +242,13 @@ class ClassificationPipelineIntegrationTests(unittest.IsolatedAsyncioTestCase):
             body_text=body_text,
             received_at=datetime.now(UTC) - timedelta(minutes=5),
             is_unread=True,
+        )
+        await self._query(
+            """
+            INSERT INTO gmail_accounts (id, encrypted_refresh_token)
+            VALUES (:account_id, 'encrypted-test-token')
+            """,
+            {"account_id": account_id},
         )
         async with self.session_factory() as session:
             message_id, job_id = await persist_synced_gmail_message(session, record)
