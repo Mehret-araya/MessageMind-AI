@@ -435,6 +435,41 @@ class OAuthBrowserFlowTests(unittest.TestCase):
         self.assertEqual(binding_cookie["secure"], "")
         self.assertEqual(response.headers["cache-control"], "no-store")
 
+    def test_browser_start_returns_sanitized_error_when_database_connection_is_refused(self):
+        client = TestClient(
+            main.app,
+            base_url="http://127.0.0.1:8000",
+            follow_redirects=False,
+        )
+        session = self.Session()
+
+        async def fail_execute(*args, **kwargs):
+            raise ConnectionRefusedError("sensitive-connection-detail")
+
+        session.execute = fail_execute
+
+        async def fake_get_session():
+            yield session
+
+        with patch.object(
+            main.settings,
+            "google_oauth_redirect_uri",
+            self.callback_uri,
+        ), patch.object(
+            main,
+            "get_session",
+            fake_get_session,
+        ):
+            response = client.get("/oauth/google/start")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.json(),
+            {"detail": {"status": "database_unavailable"}},
+        )
+        self.assertNotIn("sensitive-connection-detail", response.text)
+        self.assertEqual(session.rollbacks, 1)
+
     def test_callback_accepts_binding_from_same_browser_start(self):
         client = TestClient(
             main.app,
