@@ -13,6 +13,12 @@ from .access_logging import install_uvicorn_access_log_filter
 from .config import settings
 from .database import async_session_factory, engine, get_session
 from .classification_worker import ClassificationWorker
+from .gmail_sync import GmailSyncError
+from .gmail_sync_worker import (
+    GmailSyncWorker,
+    enqueue_gmail_sync_job,
+    gmail_sync_status,
+)
 from .oauth import (
     GMAIL_READONLY_SCOPE,
     OAUTH_COOKIE_NAME,
@@ -36,6 +42,7 @@ from .oauth import (
 
 install_uvicorn_access_log_filter()
 logger = logging.getLogger("uvicorn.error")
+DATABASE_ERRORS = (SQLAlchemyError, OSError)
 
 
 @asynccontextmanager
@@ -45,14 +52,22 @@ async def lifespan(application: FastAPI):
         model_path=settings.classification_model_path,
         timezone_name=settings.classification_timezone,
     )
+    sync_worker = GmailSyncWorker(async_session_factory)
     worker_task = asyncio.create_task(worker.run(), name="classification-worker")
+    sync_worker_task = asyncio.create_task(
+        sync_worker.run(),
+        name="gmail-sync-worker",
+    )
     application.state.classification_worker = worker
+    application.state.gmail_sync_worker = sync_worker
     try:
         yield
     finally:
         worker.stop()
+        sync_worker.stop()
         try:
             await worker_task
+            await sync_worker_task
         finally:
             await engine.dispose()
 
@@ -115,7 +130,7 @@ async def database_health_check():
     try:
         async with engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
-    except SQLAlchemyError:
+    except DATABASE_ERRORS:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"status": "unhealthy", "database": "unavailable"},
@@ -124,6 +139,77 @@ async def database_health_check():
     return {
         "status": "healthy",
         "database": "available",
+    }
+
+
+@app.get("/sync/google/status")
+async def google_sync_status():
+    async for session in get_session():
+        try:
+            sync_status = await gmail_sync_status(session)
+        except DATABASE_ERRORS:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"status": "database_unavailable"},
+            ) from None
+        except GmailSyncError as exc:
+            if exc.code != "multiple_active_accounts_not_supported":
+                raise
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"status": "multiple_active_accounts_not_supported"},
+            ) from None
+        break
+    return sync_status
+
+
+@app.post("/sync/google", status_code=status.HTTP_202_ACCEPTED)
+async def request_google_sync():
+    async for session in get_session():
+        try:
+            accounts = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id::text AS account_id
+                        FROM gmail_accounts
+                        WHERE is_active = TRUE
+                        LIMIT 2
+                        """
+                    )
+                )
+            ).mappings().all()
+            if not accounts:
+                await session.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={"status": "gmail_not_connected"},
+                )
+            if len(accounts) > 1:
+                await session.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"status": "multiple_active_accounts_not_supported"},
+                )
+            job_id = await enqueue_gmail_sync_job(
+                session,
+                accounts[0]["account_id"],
+            )
+            await session.commit()
+        except HTTPException:
+            raise
+        except DATABASE_ERRORS:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"status": "database_unavailable"},
+            ) from None
+        break
+
+    return {
+        "status": "queued" if job_id is not None else "already_queued",
     }
 
 
@@ -169,7 +255,7 @@ async def start_google_oauth(request: Request):
                 },
             )
             await session.commit()
-        except SQLAlchemyError:
+        except DATABASE_ERRORS:
             await session.rollback()
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -260,7 +346,7 @@ async def google_oauth_callback(
         except HTTPException:
             await session.rollback()
             raise
-        except SQLAlchemyError:
+        except DATABASE_ERRORS:
             await session.rollback()
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -397,7 +483,7 @@ async def google_oauth_callback(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"status": "primary_gmail_account_already_connected"},
             ) from None
-        except SQLAlchemyError:
+        except DATABASE_ERRORS:
             await session.rollback()
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -447,7 +533,7 @@ async def revoke_google_oauth():
         except HTTPException:
             await session.rollback()
             raise
-        except SQLAlchemyError:
+        except DATABASE_ERRORS:
             await session.rollback()
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -494,7 +580,7 @@ async def revoke_google_oauth():
         except HTTPException:
             await session.rollback()
             raise
-        except SQLAlchemyError:
+        except DATABASE_ERRORS:
             await session.rollback()
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
