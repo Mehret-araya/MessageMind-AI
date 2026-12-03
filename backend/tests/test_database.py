@@ -146,6 +146,22 @@ class DatabaseHealthTests(unittest.IsolatedAsyncioTestCase):
             str(raised.exception.detail),
         )
 
+    async def test_returns_sanitized_503_for_connection_refused(self):
+        error = ConnectionRefusedError("sensitive-connection-detail")
+        with patch("app.main.engine", FakeEngine(error=error)):
+            with self.assertRaises(HTTPException) as raised:
+                await database_health_check()
+
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(
+            raised.exception.detail,
+            {"status": "unhealthy", "database": "unavailable"},
+        )
+        self.assertNotIn(
+            "sensitive-connection-detail",
+            str(raised.exception.detail),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
