@@ -62,6 +62,7 @@ class ClassificationWorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch("app.main.ClassificationWorker", FakeWorker),
+            patch("app.main.GmailSyncWorker", FakeWorker),
             patch("app.main.engine") as mocked_engine,
         ):
             mocked_engine.dispose = AsyncMock()
@@ -70,9 +71,14 @@ class ClassificationWorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     application.state.classification_worker.started.wait(),
                     timeout=1,
                 )
+                await asyncio.wait_for(
+                    application.state.gmail_sync_worker.started.wait(),
+                    timeout=1,
+                )
             mocked_engine.dispose.assert_awaited_once()
 
         self.assertTrue(application.state.classification_worker.stopped.is_set())
+        self.assertTrue(application.state.gmail_sync_worker.stopped.is_set())
 
     def test_missing_local_model_uses_rules_fallback_without_logging_path(self):
         missing_path = Path("sensitive-local-model-path")
