@@ -58,17 +58,33 @@ MessageMind-AI/
 
 ## Current Development Status
 
-- [x] Phase 0 project documentation prepared.
-- [x] Seven major project decisions documented.
-- [x] Development tools checked.
-- [x] Docker Engine verified.
-- [x] Docker Compose configuration created.
-- [x] PostgreSQL database setup.
-- [ ] Google Cloud OAuth setup and live authorization verification.
-- [x] Gmail OAuth backend scaffolding and encrypted refresh-token storage.
-- [ ] Gmail synchronization implementation.
-- [ ] AI classification implementation.
-- [ ] Dashboard implementation.
+Implementation is in progress; this repository is **not ready for production
+deployment**.
+
+- Phase 0 decisions, read-only OAuth code, encrypted refresh-token storage, and
+browser-session protections are implemented. The current OAuth account cannot
+be verified because PostgreSQL is unavailable in this environment.
+- Phase 1 Gmail synchronization, background queueing, retry/recovery, and
+status APIs are implemented and covered by synthetic tests. Real Gmail sync
+has not been verified.
+- The React + TypeScript frontend builds. Settings can show authenticated sync
+status and queue a sync; inbox, message detail, manual state, and VIP APIs/UI
+are still incomplete.
+- Phase 3 classification is partial. Migration 005, frozen evaluation data,
+local model weights, and measured evaluation results are outstanding.
+- Phase 2 evaluation datasets and Phase 5 personalization are not implemented.
+- A Docker Compose VPS stack has been added for Caddy HTTPS, the backend,
+  frontend, and PostgreSQL. It has not been built or started because Docker is
+  unavailable in the current environment. A public hostname, Google redirect
+  registration, schema preflight, and encrypted-backup setup are still needed.
+- Live PostgreSQL connection checks fail in the current environment.
+  Container and live database behavior therefore have not been verified.
+
+See [the VPS deployment guide](docs/deployment.md). Do not treat passing unit
+tests or a successful frontend build as deployment approval. Complete the
+documented OAuth, database/migration, dataset, API/UI, and public-hostname
+gates first. The approved $0 AI API budget and Gmail `gmail.readonly` scope
+remain in force.
 
 ## Development Principle
 
