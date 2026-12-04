@@ -15,7 +15,11 @@ from pydantic import ValidationError
 import requests
 from sqlalchemy import text
 
-from .classification_jobs import SyncedGmailMessage, persist_synced_gmail_message
+from .classification_jobs import (
+    GmailAccountNotActiveError,
+    SyncedGmailMessage,
+    persist_synced_gmail_message,
+)
 from .oauth import OAuthConfigurationError, OAuthStateError, refresh_credentials
 
 
@@ -311,6 +315,7 @@ class GmailSynchronizer:
                     FROM gmail_accounts
                     WHERE id = :account_id
                       AND is_active = TRUE
+                    FOR UPDATE
                     """
                 ),
                 {"account_id": account_id},
@@ -556,7 +561,13 @@ class GmailSynchronizer:
             account_id=str(account_id),
         )
         async with self.session_factory() as session:
-            await persist_synced_gmail_message(session, message)
+            try:
+                await persist_synced_gmail_message(session, message)
+            except GmailAccountNotActiveError:
+                raise GmailSyncError(
+                    "gmail_account_not_connected",
+                    retryable=False,
+                ) from None
         return True
 
     async def _save_success(

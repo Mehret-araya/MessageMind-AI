@@ -2,7 +2,7 @@ import base64
 import os
 import unittest
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httplib2
 from cryptography.fernet import Fernet
@@ -163,6 +163,8 @@ class FakeDatabaseSession:
         self.statements.append((statement_text, parameters or {}))
         if "SELECT encrypted_refresh_token" in statement_text:
             return FakeMappingResult([self.account])
+        if "FROM gmail_accounts" in statement_text and "SELECT id" in statement_text:
+            return FakeMappingResult([{"id": self.account["id"]}])
         if "SELECT history_id, initial_backfill_completed" in statement_text:
             return FakeMappingResult([self.state])
         if "UPDATE gmail_sync_state" in statement_text:
@@ -314,7 +316,10 @@ class GmailSynchronizerTests(unittest.IsolatedAsyncioTestCase):
     account_id = str(uuid4())
 
     def make_sync(self, service, *, initial=False, history_id=None):
-        account = {"encrypted_refresh_token": "encrypted-refresh-token"}
+        account = {
+            "id": UUID(self.account_id),
+            "encrypted_refresh_token": "encrypted-refresh-token",
+        }
         state = {
             "history_id": history_id,
             "initial_backfill_completed": initial,
@@ -495,6 +500,8 @@ class GmailSyncFailureTests(unittest.IsolatedAsyncioTestCase):
 
         async def execute(self, statement, parameters=None):
             self.calls.append((str(statement), parameters or {}))
+            if "SELECT id" in str(statement) and "FROM gmail_accounts" in str(statement):
+                return FakeMappingResult([{"id": uuid4()}])
             return FakeMappingResult()
 
         async def commit(self):
@@ -522,12 +529,12 @@ class GmailSyncFailureTests(unittest.IsolatedAsyncioTestCase):
 
         await fail_gmail_sync_job(session, job, error)
 
-        job_update = session.calls[0][1]
+        job_update = session.calls[1][1]
         self.assertEqual(job_update["status"], "pending")
         self.assertEqual(job_update["error_code"], "gmail_api_unavailable")
         self.assertEqual(job_update["delay_seconds"], 30)
-        self.assertEqual(session.calls[2][1]["error_code"], "gmail_api_unavailable")
-        self.assertEqual(session.calls[2][1]["retryable"], True)
+        self.assertEqual(session.calls[3][1]["error_code"], "gmail_api_unavailable")
+        self.assertEqual(session.calls[3][1]["retryable"], True)
         self.assertEqual(session.commits, 1)
 
     async def test_permanent_and_exhausted_failures_stop_retrying(self):
@@ -546,7 +553,7 @@ class GmailSyncFailureTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(expected=expected):
                 session = self.Session()
                 await fail_gmail_sync_job(session, job, error)
-                self.assertEqual(session.calls[0][1]["status"], expected)
+                self.assertEqual(session.calls[1][1]["status"], expected)
 
     async def test_worker_records_retryable_sync_error_without_logging_message_data(self):
         session = self.Session()
@@ -566,13 +573,15 @@ class GmailSyncFailureTests(unittest.IsolatedAsyncioTestCase):
         output = "\n".join(logs.output)
         self.assertIn("gmail_api_unavailable", output)
         self.assertNotIn("refresh-token", output)
-        self.assertEqual(session.calls[0][1]["status"], "pending")
+        self.assertEqual(session.calls[1][1]["status"], "pending")
 
     async def test_enqueue_sync_job_uses_account_identity_and_deduplicates(self):
         class EnqueueSession(self.Session):
             async def execute(self, statement, parameters=None):
                 statement_text = str(statement)
                 self.calls.append((statement_text, parameters or {}))
+                if "SELECT id" in statement_text and "FROM gmail_accounts" in statement_text:
+                    return FakeMappingResult([{"id": uuid4()}])
                 if "RETURNING id::text AS job_id" in statement_text:
                     return FakeMappingResult([{"job_id": "job-id"}])
                 return FakeMappingResult()
@@ -586,13 +595,37 @@ class GmailSyncFailureTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(job_id, "job-id")
-        self.assertEqual(session.calls[1][1]["account_id"], account_id)
-        self.assertEqual(session.calls[1][1]["mode"], "manual")
-        self.assertIn("status IN ('pending', 'processing')", session.calls[1][0])
+        self.assertEqual(session.calls[2][1]["account_id"], account_id)
+        self.assertEqual(session.calls[2][1]["mode"], "manual")
+        self.assertIn("status IN ('pending', 'processing')", session.calls[2][0])
+
+    async def test_sync_job_is_not_enqueued_for_inactive_account(self):
+        class InactiveAccountSession:
+            def __init__(self):
+                self.calls = []
+
+            async def execute(self, statement, parameters=None):
+                self.calls.append(str(statement))
+                return FakeMappingResult()
+
+        session = InactiveAccountSession()
+        job_id = await enqueue_gmail_sync_job(session, str(uuid4()))
+
+        self.assertIsNone(job_id)
+        self.assertEqual(len(session.calls), 1)
+        self.assertIn("is_active = TRUE", session.calls[0])
 
     async def test_sync_status_sanitizes_unrecognized_database_error_text(self):
+        account_id = uuid4()
+
         class StatusSession:
+            def __init__(self):
+                self.statement = None
+                self.parameters = None
+
             async def execute(self, statement, parameters=None):
+                self.statement = str(statement)
+                self.parameters = parameters
                 return FakeMappingResult(
                     [
                         {
@@ -606,21 +639,26 @@ class GmailSyncFailureTests(unittest.IsolatedAsyncioTestCase):
                     ]
                 )
 
-        result = await gmail_sync_status(StatusSession())
+        session = StatusSession()
+        result = await gmail_sync_status(session, account_id)
 
         self.assertEqual(result["last_error"], "sync_failed")
         self.assertNotIn("private body or token detail", str(result))
         self.assertNotIn("account_id", result)
+        self.assertIn("account.id = :account_id", session.statement)
+        self.assertEqual(session.parameters["account_id"], account_id)
 
 
 class GmailSyncRouteTests(unittest.TestCase):
     class RouteSession:
         def __init__(self, accounts):
             self.accounts = accounts
+            self.calls = []
             self.commits = 0
             self.rollbacks = 0
 
         async def execute(self, statement, parameters=None):
+            self.calls.append((str(statement), parameters or {}))
             return FakeMappingResult(self.accounts)
 
         async def commit(self):
@@ -635,27 +673,79 @@ class GmailSyncRouteTests(unittest.TestCase):
 
         return TestClient(main.app), fake_get_session
 
+    def authenticated_client(self, account_id):
+        client = TestClient(main.app)
+        client.cookies.set(
+            main.APP_SESSION_COOKIE_NAME,
+            main.create_app_session(account_id),
+        )
+        return client
+
     def test_sync_endpoint_queues_without_exposing_credentials_or_content(self):
         account_id = str(uuid4())
         session = self.RouteSession([{"account_id": account_id}])
-        client, fake_get_session = self.make_client(session)
+        client = self.authenticated_client(account_id)
+
+        async def fake_get_session():
+            yield session
+
         with patch.object(main, "get_session", fake_get_session), patch.object(
             main,
             "enqueue_gmail_sync_job",
             new=AsyncMock(return_value="sync-job-id"),
         ) as enqueue:
-            response = client.post("/sync/google")
+            response = client.post(
+                "/sync/google",
+                headers={"origin": main.settings.frontend_origin},
+            )
 
         self.assertEqual(response.status_code, 202)
         self.assertEqual(response.json(), {"status": "queued"})
         enqueue.assert_awaited_once_with(session, account_id)
+        self.assertIn("WHERE id = :account_id", session.calls[0][0])
+        self.assertEqual(session.calls[0][1]["account_id"], UUID(account_id))
         self.assertNotIn("refresh-token", response.text)
+
+    def test_sync_endpoint_requires_authenticated_session(self):
+        response = TestClient(main.app).post(
+            "/sync/google",
+            headers={"origin": main.settings.frontend_origin},
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.json(),
+            {"detail": {"status": "application_session_required"}},
+        )
+
+    def test_sync_endpoint_rejects_cross_origin_request(self):
+        account_id = uuid4()
+        client = self.authenticated_client(account_id)
+
+        response = client.post(
+            "/sync/google",
+            headers={"origin": "https://attacker.example"},
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(
+            response.json(),
+            {"detail": {"status": "same_origin_request_required"}},
+        )
 
     def test_sync_endpoint_reports_disconnected_account(self):
         session = self.RouteSession([])
-        client, fake_get_session = self.make_client(session)
+        account_id = uuid4()
+        client = self.authenticated_client(account_id)
+
+        async def fake_get_session():
+            yield session
+
         with patch.object(main, "get_session", fake_get_session):
-            response = client.post("/sync/google")
+            response = client.post(
+                "/sync/google",
+                headers={"origin": main.settings.frontend_origin},
+            )
         self.assertEqual(response.status_code, 404)
         self.assertEqual(
             response.json(),
@@ -664,7 +754,12 @@ class GmailSyncRouteTests(unittest.TestCase):
 
     def test_status_endpoint_returns_sanitized_sync_status(self):
         session = self.RouteSession([])
-        client, fake_get_session = self.make_client(session)
+        account_id = uuid4()
+        client = self.authenticated_client(account_id)
+
+        async def fake_get_session():
+            yield session
+
         expected = {
             "status": "idle",
             "initial_backfill_completed": False,
@@ -676,10 +771,20 @@ class GmailSyncRouteTests(unittest.TestCase):
             main,
             "gmail_sync_status",
             new=AsyncMock(return_value=expected),
-        ):
+        ) as sync_status:
             response = client.get("/sync/google/status")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), expected)
+        sync_status.assert_awaited_once_with(session, account_id)
+
+    def test_status_endpoint_requires_authenticated_session(self):
+        response = TestClient(main.app).get("/sync/google/status")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.json(),
+            {"detail": {"status": "application_session_required"}},
+        )
 
 
 if __name__ == "__main__":

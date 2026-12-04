@@ -6,6 +6,7 @@ import unittest
 from http.cookies import SimpleCookie
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
+from uuid import UUID, uuid4
 
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
@@ -13,6 +14,8 @@ from fastapi.testclient import TestClient
 from google.auth.exceptions import RefreshError
 from pydantic import SecretStr, ValidationError
 from requests import RequestException, Timeout
+from starlette.requests import Request as StarletteRequest
+from starlette.responses import Response as StarletteResponse
 
 TEST_DATABASE_ENV = {
     "POSTGRES_DB": "test_database",
@@ -59,6 +62,25 @@ oauth.settings.google_oauth_client_secret = SecretStr(
 oauth.settings.oauth_token_encryption_key = SecretStr(
     TEST_DATABASE_ENV["OAUTH_TOKEN_ENCRYPTION_KEY"]
 )
+
+
+def authenticated_request(account_id):
+    session_token = main.create_app_session(account_id)
+    return StarletteRequest(
+        {
+            "type": "http",
+            "headers": [
+                (
+                    b"origin",
+                    main.settings.frontend_origin.encode("ascii"),
+                ),
+                (
+                    b"cookie",
+                    f"{main.APP_SESSION_COOKIE_NAME}={session_token}".encode("ascii"),
+                )
+            ],
+        }
+    )
 
 
 class OAuthEncryptionTests(unittest.TestCase):
@@ -584,6 +606,7 @@ class OAuthBrowserFlowTests(unittest.TestCase):
         )
         start_session = self.Session()
         consume_session = self.Session({"id": "consumed-state"})
+        account_id = str(uuid4())
         refresh_token = "refresh-token-never-store-plaintext"
         access_token = "access-token-never-log"
         client_secret = TEST_DATABASE_ENV["GOOGLE_OAUTH_CLIENT_SECRET"]
@@ -611,7 +634,7 @@ class OAuthBrowserFlowTests(unittest.TestCase):
                 if "SELECT id, email_address" in sql:
                     return Result(rows=[])
                 if "INSERT INTO gmail_accounts" in sql:
-                    return Result(row={"id": "primary-account"})
+                    return Result(row={"id": account_id})
                 return Result()
 
             async def commit(inner_self):
@@ -681,6 +704,23 @@ class OAuthBrowserFlowTests(unittest.TestCase):
         self.assertNotIn(access_token, response_text)
         self.assertNotIn(client_secret, response_text)
         self.assertNotIn(encryption_key, response_text)
+        self.assertEqual(response.json()["status"], "connected")
+        self.assertEqual(
+            main.validate_app_session(
+                client.cookies.get(main.APP_SESSION_COOKIE_NAME)
+            ),
+            UUID(account_id),
+        )
+        cookies = SimpleCookie()
+        for set_cookie in response.headers.get_list("set-cookie"):
+            cookies.load(set_cookie)
+        session_cookie = cookies[main.APP_SESSION_COOKIE_NAME]
+        self.assertTrue(session_cookie["httponly"])
+        self.assertEqual(session_cookie["samesite"], "strict")
+        self.assertEqual(
+            session_cookie["max-age"],
+            str(main.APP_SESSION_TTL_SECONDS),
+        )
 
         account_insert = next(
             (sql, params)
@@ -1062,6 +1102,7 @@ class OAuthTransactionTests(unittest.IsolatedAsyncioTestCase):
             await main.consume_oauth_state(session, "a" * 64, "b" * 64)
 
     async def test_revocation_uses_network_outside_database_transaction(self):
+        account_id = uuid4()
         select_session = Mock()
         select_session.commit = AsyncMock()
         select_session.rollback = AsyncMock()
@@ -1069,7 +1110,7 @@ class OAuthTransactionTests(unittest.IsolatedAsyncioTestCase):
         class AccountRows:
             def all(self):
                 return [{
-                    "id": "account-id",
+                    "id": account_id,
                     "encrypted_refresh_token": "encrypted-token",
                 }]
 
@@ -1106,15 +1147,30 @@ class OAuthTransactionTests(unittest.IsolatedAsyncioTestCase):
             main,
             "revoke_credentials",
         ) as revoke:
-            response = await main.revoke_google_oauth()
+            http_response = StarletteResponse()
+            response = await main.revoke_google_oauth(
+                authenticated_request(account_id),
+                http_response,
+            )
 
         revoke.assert_called_once_with("encrypted-token")
         self.assertEqual(response, {"status": "disconnected"})
         select_session.commit.assert_awaited_once()
         update_session.commit.assert_awaited_once()
+        select_statement = str(select_session.execute.await_args.args[0])
+        self.assertIn("WHERE id = :account_id", select_statement)
+        self.assertNotIn("is_active = TRUE", select_statement)
+        self.assertIn("messagemind_session", http_response.headers["set-cookie"])
 
 
 class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.account_id = uuid4()
+        self.response = None
+
+    def make_request(self):
+        return authenticated_request(self.account_id)
+
     class Result:
         def __init__(self, rows=None, first=None):
             self.rows = rows or []
@@ -1148,6 +1204,14 @@ class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
             self.execute_calls.append((str(statement), parameters))
             if self.execute_error:
                 raise self.execute_error
+            if "SELECT id, encrypted_refresh_token" in str(statement):
+                requested_account = parameters["account_id"]
+                matching_rows = [
+                    row
+                    for row in self.result.rows
+                    if row["id"] == requested_account
+                ]
+                return OAuthRevocationRouteTests.Result(rows=matching_rows)
             return self.result
 
         async def commit(self):
@@ -1171,7 +1235,11 @@ class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
                 side_effect=revoke_side_effect,
             ) as revoke:
                 self.revoke_mock = revoke
-                result = await main.revoke_google_oauth()
+                self.response = StarletteResponse()
+                result = await main.revoke_google_oauth(
+                    self.make_request(),
+                    self.response,
+                )
         return result, revoke
 
     async def test_missing_account_does_not_contact_google(self):
@@ -1183,26 +1251,33 @@ class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.rollbacks, 1)
         self.revoke_mock.assert_not_called()
 
-    async def test_multiple_active_accounts_do_not_contact_google(self):
+    async def test_account_lookup_is_scoped_to_signed_session(self):
         session = self.Session(
             rows=[
-                {"id": "first", "encrypted_refresh_token": "first-token"},
-                {"id": "second", "encrypted_refresh_token": "second-token"},
+                {
+                    "id": uuid4(),
+                    "encrypted_refresh_token": "unrelated-token",
+                },
             ]
         )
         with self.assertRaises(HTTPException) as raised:
             await self.invoke_with_sessions([session])
-        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(raised.exception.status_code, 404)
         self.assertEqual(
-            raised.exception.detail,
-            {"status": "multiple_active_accounts_not_supported"},
+            session.execute_calls[0][1]["account_id"],
+            self.account_id,
         )
         self.assertEqual(session.rollbacks, 1)
         self.revoke_mock.assert_not_called()
 
     async def test_google_revocation_failure_preserves_local_account(self):
         session = self.Session(
-            rows=[{"id": "account", "encrypted_refresh_token": "encrypted-token"}]
+            rows=[
+                {
+                    "id": self.account_id,
+                    "encrypted_refresh_token": "encrypted-token",
+                }
+            ]
         )
         with self.assertRaises(HTTPException) as raised:
             await self.invoke_with_sessions(
@@ -1219,10 +1294,15 @@ class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_database_update_failure_after_remote_success_is_explicit(self):
         lookup = self.Session(
-            rows=[{"id": "account", "encrypted_refresh_token": "encrypted-token"}]
+            rows=[
+                {
+                    "id": self.account_id,
+                    "encrypted_refresh_token": "encrypted-token",
+                }
+            ]
         )
         update = self.Session(
-            first={"id": "account"},
+            first={"id": self.account_id},
             commit_error=main.SQLAlchemyError("private database detail"),
         )
         with self.assertRaises(HTTPException) as raised:
@@ -1239,7 +1319,10 @@ class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(update.rollbacks, 1)
         self.assertNotIn("private database detail", str(raised.exception.detail))
         update_statement, update_parameters = update.execute_calls[0]
-        self.assertIn("encrypted_refresh_token = :encrypted_refresh_token", update_statement)
+        self.assertIn(
+            "encrypted_refresh_token = :encrypted_refresh_token",
+            update_statement,
+        )
         self.assertEqual(
             update_parameters["encrypted_refresh_token"],
             "encrypted-token",
@@ -1247,7 +1330,12 @@ class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_database_update_statement_failure_after_remote_success(self):
         lookup = self.Session(
-            rows=[{"id": "account", "encrypted_refresh_token": "encrypted-token"}]
+            rows=[
+                {
+                    "id": self.account_id,
+                    "encrypted_refresh_token": "encrypted-token",
+                }
+            ]
         )
         update = self.Session(
             execute_error=main.SQLAlchemyError("private database detail")

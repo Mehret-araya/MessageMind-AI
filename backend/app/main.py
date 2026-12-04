@@ -2,10 +2,12 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 import logging
+from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
@@ -13,6 +15,10 @@ from .access_logging import install_uvicorn_access_log_filter
 from .config import settings
 from .database import async_session_factory, engine, get_session
 from .classification_worker import ClassificationWorker
+from .local_data import (
+    LocalGmailAccountNotFound,
+    delete_local_gmail_data as delete_stored_gmail_data,
+)
 from .gmail_sync import GmailSyncError
 from .gmail_sync_worker import (
     GmailSyncWorker,
@@ -39,10 +45,30 @@ from .oauth import (
     validate_authorization_state,
     validate_browser_binding,
 )
+from .session_auth import (
+    APP_SESSION_COOKIE_NAME,
+    APP_SESSION_TTL_SECONDS,
+    AppSessionConfigurationError,
+    create_app_session,
+    validate_app_session,
+)
 
 install_uvicorn_access_log_filter()
 logger = logging.getLogger("uvicorn.error")
 DATABASE_ERRORS = (SQLAlchemyError, OSError)
+DELETE_LOCAL_GMAIL_DATA_CONFIRMATION = "DELETE MY LOCAL GMAIL DATA"
+DELETE_LOCAL_GMAIL_DATA_ACTION = "delete-local-gmail-data"
+
+
+class LocalGmailDataDeletionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    confirmation: Literal[DELETE_LOCAL_GMAIL_DATA_CONFIRMATION] = Field(
+        description=(
+            "Must exactly equal DELETE MY LOCAL GMAIL DATA to confirm "
+            "permanent local deletion."
+        )
+    )
 
 
 @asynccontextmanager
@@ -117,6 +143,18 @@ def ensure_primary_account(existing: list[dict], email_address: str) -> None:
         )
 
 
+def authenticated_account_id(request: Request):
+    account_id = validate_app_session(
+        request.cookies.get(APP_SESSION_COOKIE_NAME)
+    )
+    if account_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"status": "application_session_required"},
+        )
+    return account_id
+
+
 @app.get("/health")
 async def health_check():
     return {
@@ -143,10 +181,11 @@ async def database_health_check():
 
 
 @app.get("/sync/google/status")
-async def google_sync_status():
+async def google_sync_status(request: Request):
+    account_id = authenticated_account_id(request)
     async for session in get_session():
         try:
-            sync_status = await gmail_sync_status(session)
+            sync_status = await gmail_sync_status(session, account_id)
         except DATABASE_ERRORS:
             await session.rollback()
             raise HTTPException(
@@ -166,7 +205,13 @@ async def google_sync_status():
 
 
 @app.post("/sync/google", status_code=status.HTTP_202_ACCEPTED)
-async def request_google_sync():
+async def request_google_sync(request: Request):
+    if request.headers.get("origin") != settings.frontend_origin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"status": "same_origin_request_required"},
+        )
+    account_id = authenticated_account_id(request)
     async for session in get_session():
         try:
             accounts = (
@@ -175,10 +220,12 @@ async def request_google_sync():
                         """
                         SELECT id::text AS account_id
                         FROM gmail_accounts
-                        WHERE is_active = TRUE
+                        WHERE id = :account_id
+                          AND is_active = TRUE
                         LIMIT 2
                         """
-                    )
+                    ),
+                    {"account_id": account_id},
                 )
             ).mappings().all()
             if not accounts:
@@ -197,6 +244,26 @@ async def request_google_sync():
                 session,
                 accounts[0]["account_id"],
             )
+            if job_id is None:
+                active_account = (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT id
+                            FROM gmail_accounts
+                            WHERE id::text = :account_id
+                              AND is_active = TRUE
+                            """
+                        ),
+                        {"account_id": accounts[0]["account_id"]},
+                    )
+                ).mappings().first()
+                if active_account is None:
+                    await session.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail={"status": "gmail_not_connected"},
+                    )
             await session.commit()
         except HTTPException:
             raise
@@ -473,6 +540,7 @@ async def google_oauth_callback(
                 ),
                 {"account_id": account["id"]},
             )
+            app_session_token = create_app_session(account["id"])
             await session.commit()
         except HTTPException:
             await session.rollback()
@@ -483,6 +551,12 @@ async def google_oauth_callback(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"status": "primary_gmail_account_already_connected"},
             ) from None
+        except AppSessionConfigurationError:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"status": "oauth_not_configured"},
+            ) from None
         except DATABASE_ERRORS:
             await session.rollback()
             raise HTTPException(
@@ -491,6 +565,16 @@ async def google_oauth_callback(
             ) from None
         break
 
+    response.set_cookie(
+        key=APP_SESSION_COOKIE_NAME,
+        value=app_session_token,
+        httponly=True,
+        secure=oauth_cookie_is_secure(),
+        samesite="strict",
+        max_age=APP_SESSION_TTL_SECONDS,
+        path="/",
+    )
+    response.headers["Cache-Control"] = "no-store"
     return {
         "status": "connected",
         "email_address": email_address,
@@ -498,9 +582,53 @@ async def google_oauth_callback(
     }
 
 
+@app.post(
+    "/privacy/gmail-data/delete",
+    summary="Permanently delete locally stored Gmail data",
+)
+async def delete_local_gmail_data_endpoint(
+    request: Request,
+    payload: LocalGmailDataDeletionRequest,
+):
+    if request.headers.get("origin") != settings.frontend_origin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"status": "same_origin_request_required"},
+        )
+    if request.headers.get("x-messagemind-action") != DELETE_LOCAL_GMAIL_DATA_ACTION:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"status": "explicit_action_header_required"},
+        )
+
+    account_id = authenticated_account_id(request)
+    async for session in get_session():
+        try:
+            await delete_stored_gmail_data(session, account_id)
+        except LocalGmailAccountNotFound:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"status": "gmail_account_not_found"},
+            ) from None
+        except DATABASE_ERRORS:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"status": "database_unavailable"},
+            ) from None
+        break
+
+    return {"status": "deleted"}
+
+
 @app.post("/oauth/google/revoke")
-async def revoke_google_oauth():
-    account_id = None
+async def revoke_google_oauth(request: Request, response: Response):
+    if request.headers.get("origin") != settings.frontend_origin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"status": "same_origin_request_required"},
+        )
+    account_id = authenticated_account_id(request)
     encrypted_refresh_token = None
 
     async for session in get_session():
@@ -511,21 +639,17 @@ async def revoke_google_oauth():
                         """
                         SELECT id, encrypted_refresh_token
                         FROM gmail_accounts
-                        WHERE is_active = TRUE
-                        LIMIT 2
+                        WHERE id = :account_id
+                          AND encrypted_refresh_token <> ''
                         """
-                    )
+                    ),
+                    {"account_id": account_id},
                 )
             ).mappings().all()
             if not account:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail={"status": "gmail_not_connected"},
-                )
-            if len(account) > 1:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail={"status": "multiple_active_accounts_not_supported"},
                 )
             account_id = account[0]["id"]
             encrypted_refresh_token = account[0]["encrypted_refresh_token"]
@@ -560,7 +684,6 @@ async def revoke_google_oauth():
                             encrypted_refresh_token = '',
                             updated_at = NOW()
                         WHERE id = :id
-                          AND is_active = TRUE
                           AND encrypted_refresh_token = :encrypted_refresh_token
                         RETURNING id
                         """
@@ -590,4 +713,12 @@ async def revoke_google_oauth():
             ) from None
         break
 
+    response.delete_cookie(
+        key=APP_SESSION_COOKIE_NAME,
+        httponly=True,
+        secure=oauth_cookie_is_secure(),
+        samesite="strict",
+        path="/",
+    )
+    response.headers["Cache-Control"] = "no-store"
     return {"status": "disconnected"}

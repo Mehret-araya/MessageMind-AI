@@ -28,6 +28,10 @@ class ClassificationJob:
     worker_id: str
 
 
+class GmailAccountNotActiveError(RuntimeError):
+    pass
+
+
 class SyncedGmailMessage(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -54,6 +58,25 @@ class SyncedGmailMessage(BaseModel):
 async def enqueue_classification_job(session, message_id: str) -> str | None:
     message_uuid = UUID(message_id)
     message_uuid_string = str(message_uuid)
+    account = (
+        await session.execute(
+            text(
+                """
+                SELECT account.id
+                FROM gmail_accounts AS account
+                JOIN gmail_messages AS message
+                  ON message.account_id = account.id
+                WHERE message.id = :message_id
+                FOR UPDATE OF account
+                """
+            ),
+            {"message_id": message_uuid},
+        )
+    ).mappings().first()
+    if account is None:
+        await session.rollback()
+        return None
+
     await session.execute(
         text(
             """
@@ -80,6 +103,11 @@ async def enqueue_classification_job(session, message_id: str) -> str | None:
                 WHERE job_type = 'classification'
                   AND payload ->> 'message_id' = CAST(:message_id AS text)
             )
+              AND EXISTS (
+                  SELECT 1
+                  FROM gmail_messages
+                  WHERE id = CAST(:message_id AS uuid)
+              )
               AND NOT EXISTS (
                 SELECT 1
                 FROM message_analysis
@@ -100,6 +128,22 @@ async def persist_synced_gmail_message(
 ) -> tuple[str, str | None]:
     account_id = UUID(message.account_id)
     try:
+        account_result = await session.execute(
+            text(
+                """
+                SELECT id
+                FROM gmail_accounts
+                WHERE id = :account_id
+                  AND is_active = TRUE
+                FOR UPDATE
+                """
+            ),
+            {"account_id": account_id},
+        )
+        if account_result.mappings().first() is None:
+            await session.rollback()
+            raise GmailAccountNotActiveError
+
         thread_result = await session.execute(
             text(
                 """
@@ -449,6 +493,28 @@ async def record_classification_failure(
         retry_base_seconds * (2 ** min(max(job.attempts - 1, 0), 10)),
     )
     try:
+        try:
+            message_id = UUID(dead_letter.message_id)
+        except (ValueError, TypeError, AttributeError):
+            message_id = None
+        if message_id is not None:
+            message_result = await session.execute(
+                text(
+                    """
+                    SELECT account.id
+                    FROM gmail_accounts AS account
+                    JOIN gmail_messages AS message
+                      ON message.account_id = account.id
+                    WHERE message.id = :message_id
+                    FOR UPDATE OF account
+                    """
+                ),
+                {"message_id": message_id},
+            )
+            if message_result.mappings().first() is None:
+                await session.rollback()
+                return False
+
         result = await session.execute(
             text(
                 """
@@ -487,10 +553,6 @@ async def record_classification_failure(
         if result.mappings().first() is None:
             await session.rollback()
             raise ClassificationJobLeaseLost("classification job lease was lost")
-        try:
-            message_id = str(UUID(dead_letter.message_id))
-        except (ValueError, TypeError, AttributeError):
-            message_id = None
         await session.execute(
             text(
                 """
@@ -508,7 +570,7 @@ async def record_classification_failure(
             ),
             {
                 "job_id": UUID(job.job_id),
-                "message_id": UUID(message_id) if message_id else None,
+                "message_id": message_id,
                 "error_type": dead_letter.error_type,
                 "retryable": retryable,
             },

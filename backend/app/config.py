@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     google_oauth_redirect_uri: str = "http://127.0.0.1:8000/oauth/google/callback"
     oauth_token_encryption_key: SecretStr | None = None
     oauth_cookie_secure: bool = False
+    frontend_origin: str = "http://127.0.0.1:5173"
     classification_model_path: Path | None = None
     classification_timezone: str = "UTC"
 
@@ -52,6 +53,25 @@ class Settings(BaseSettings):
             "::1",
         }:
             raise ValueError("HTTP OAuth redirects are only allowed on loopback")
+        return value
+
+    @field_validator("frontend_origin")
+    @classmethod
+    def validate_frontend_origin(cls, value: str) -> str:
+        try:
+            parsed = urlsplit(value)
+        except ValueError as exc:
+            raise ValueError("Frontend origin is malformed") from exc
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("Frontend origin must use HTTP or HTTPS and include a host")
+        if parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+            raise ValueError("Frontend origin must contain only scheme, host, and port")
+        if parsed.scheme == "http" and parsed.hostname not in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        }:
+            raise ValueError("HTTP frontend origins are only allowed on loopback")
         return value
 
     @field_validator("oauth_token_encryption_key")

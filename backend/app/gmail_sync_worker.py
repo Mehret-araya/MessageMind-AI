@@ -65,6 +65,23 @@ async def enqueue_gmail_sync_job(
     if mode not in {"manual", "reconcile"}:
         raise ValueError("unsupported Gmail synchronization mode")
 
+    account = (
+        await session.execute(
+            text(
+                """
+                SELECT id
+                FROM gmail_accounts
+                WHERE id = :account_id
+                  AND is_active = TRUE
+                FOR UPDATE
+                """
+            ),
+            {"account_id": account_uuid},
+        )
+    ).mappings().first()
+    if account is None:
+        return None
+
     await session.execute(
         text(
             """
@@ -234,11 +251,18 @@ async def claim_next_gmail_sync_job(
             """
             WITH candidate AS (
                 SELECT id
-                FROM background_jobs
+                FROM background_jobs AS candidate_job
                 WHERE job_type = :job_type
                   AND status = 'pending'
                   AND available_at <= NOW()
                   AND attempts < max_attempts
+                  AND EXISTS (
+                      SELECT 1
+                      FROM gmail_accounts AS account
+                      WHERE account.is_active = TRUE
+                        AND account.id::text =
+                            candidate_job.payload ->> 'account_id'
+                  )
                 ORDER BY available_at, created_at
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
@@ -332,6 +356,24 @@ async def fail_gmail_sync_job(
     *,
     retry_base_seconds: int = 30,
 ) -> None:
+    account = (
+        await session.execute(
+            text(
+                """
+                SELECT id
+                FROM gmail_accounts
+                WHERE id = :account_id
+                  AND is_active = TRUE
+                FOR UPDATE
+                """
+            ),
+            {"account_id": UUID(job.account_id)},
+        )
+    ).mappings().first()
+    if account is None:
+        await session.rollback()
+        return
+
     retryable = error.retryable
     exhausted = job.attempts >= job.max_attempts
     if not retryable:
@@ -404,7 +446,7 @@ async def fail_gmail_sync_job(
     await session.commit()
 
 
-async def gmail_sync_status(session) -> dict[str, Any]:
+async def gmail_sync_status(session, account_id: UUID) -> dict[str, Any]:
     result = await session.execute(
         text(
             """
@@ -428,11 +470,12 @@ async def gmail_sync_status(session) -> dict[str, Any]:
                 LIMIT 1
             ) AS job ON TRUE
             WHERE account.is_active = TRUE
+              AND account.id = :account_id
             ORDER BY account.connected_at DESC
             LIMIT 2
             """
         ),
-        {"job_type": SYNC_JOB_TYPE},
+        {"job_type": SYNC_JOB_TYPE, "account_id": account_id},
     )
     rows = result.mappings().all()
     if not rows:
