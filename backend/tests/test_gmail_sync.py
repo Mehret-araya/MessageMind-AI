@@ -493,6 +493,32 @@ class GmailSynchronizerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GmailSyncFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_inactive_status_reports_stored_credentials_without_sync_fields(self):
+        account_id = uuid4()
+
+        class StatusSession:
+            async def execute(self, statement, parameters=None):
+                return FakeMappingResult([{
+                    "is_active": False,
+                    "credentials_stored": True,
+                    "initial_backfill_completed": True,
+                    "last_successful_sync_at": "secret-date",
+                    "last_reconciliation_at": "secret-date",
+                    "last_error": "private-error",
+                    "job_status": "failed",
+                    "job_error": "private-error",
+                }])
+
+        result = await gmail_sync_status(StatusSession(), account_id)
+        self.assertEqual(result, {
+            "status": "not_connected",
+            "credentials_stored": True,
+            "initial_backfill_completed": False,
+            "last_successful_sync_at": None,
+            "last_reconciliation_at": None,
+            "last_error": None,
+        })
+
     class Session:
         def __init__(self):
             self.calls = []
@@ -659,6 +685,10 @@ class GmailSyncRouteTests(unittest.TestCase):
 
         async def execute(self, statement, parameters=None):
             self.calls.append((str(statement), parameters or {}))
+            if "SELECT is_active, encrypted_refresh_token" in str(statement):
+                return FakeMappingResult(
+                    [{"is_active": True, "encrypted_refresh_token": "encrypted"}]
+                )
             return FakeMappingResult(self.accounts)
 
         async def commit(self):
@@ -762,6 +792,7 @@ class GmailSyncRouteTests(unittest.TestCase):
 
         expected = {
             "status": "idle",
+            "credentials_stored": True,
             "initial_backfill_completed": False,
             "last_successful_sync_at": None,
             "last_reconciliation_at": None,
