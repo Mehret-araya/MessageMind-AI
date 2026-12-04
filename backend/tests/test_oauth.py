@@ -754,6 +754,210 @@ class OAuthBrowserFlowTests(unittest.TestCase):
             self.assertNotIn(secret, all_parameters)
             self.assertNotIn(secret, all_logs)
 
+    def _run_callback_persistence(
+        self,
+        *,
+        existing_active_accounts,
+        account_id,
+        sync_states,
+        email_address="primary@gmail.com",
+    ):
+        client = TestClient(
+            main.app,
+            base_url="http://127.0.0.1:8000",
+            follow_redirects=False,
+        )
+        start_session = self.Session()
+        consume_session = self.Session({"id": "consumed-state"})
+        captured_statements = []
+
+        class Result:
+            def __init__(self, rows=None, row=None):
+                self.rows = rows or []
+                self.row = row
+
+            def mappings(self):
+                return self
+
+            def all(self):
+                return self.rows
+
+            def first(self):
+                return self.row
+
+        class ReconnectSession:
+            async def execute(inner_self, statement, parameters=None):
+                sql = str(statement)
+                captured_statements.append((sql, parameters))
+                if "SELECT id, email_address" in sql:
+                    return Result(rows=existing_active_accounts)
+                if "INSERT INTO gmail_accounts" in sql:
+                    return Result(row={"id": account_id})
+                if "INSERT INTO gmail_sync_state" in sql:
+                    normalized_sql = " ".join(sql.split())
+                    target_id = parameters["account_id"]
+                    if target_id not in sync_states:
+                        sync_states[target_id] = {
+                            "account_id": target_id,
+                            "history_id": None,
+                            "initial_backfill_completed": False,
+                            "last_successful_sync_at": None,
+                            "last_reconciliation_at": None,
+                            "last_error": None,
+                        }
+                    elif "DO UPDATE" in normalized_sql:
+                        sync_states[target_id]["initial_backfill_completed"] = False
+                    return Result()
+                return Result()
+
+            async def commit(inner_self):
+                return None
+
+            async def rollback(inner_self):
+                return None
+
+        sessions = iter((start_session, consume_session, ReconnectSession()))
+
+        async def fake_get_session():
+            yield next(sessions)
+
+        credentials = Mock(
+            token="access-token-value",
+            refresh_token="refresh-token-value",
+        )
+        with patch.object(
+            main.settings,
+            "google_oauth_redirect_uri",
+            self.callback_uri,
+        ), patch.object(
+            main.settings,
+            "oauth_cookie_secure",
+            False,
+        ), patch.object(
+            main,
+            "get_session",
+            fake_get_session,
+        ), patch.object(
+            main,
+            "exchange_authorization_code",
+            return_value=credentials,
+        ), patch.object(
+            main,
+            "gmail_primary_address",
+            return_value=email_address,
+        ):
+            start_response = client.get("/oauth/google/start")
+            state = parse_qs(
+                urlsplit(start_response.headers["location"]).query
+            )["state"][0]
+            response = client.get(
+                "/oauth/google/callback",
+                params={"state": state, "code": "authorization-code"},
+            )
+
+        return response, captured_statements
+
+    def test_callback_uses_do_nothing_and_preserves_sync_state_on_reconnect(self):
+        account_id = str(uuid4())
+        preserved_state = {
+            "account_id": account_id,
+            "history_id": "987654",
+            "initial_backfill_completed": True,
+            "last_successful_sync_at": "2026-12-03T12:00:00+00:00",
+            "last_reconciliation_at": "2026-12-03T06:00:00+00:00",
+            "last_error": "oauth_refresh_rejected",
+        }
+        scenarios = (
+            (
+                "connected_account_reconnect",
+                [{"id": account_id, "email_address": "primary@gmail.com"}],
+            ),
+            (
+                "disconnected_account_reconnect_with_retained_state",
+                [],
+            ),
+        )
+
+        for label, existing_active_accounts in scenarios:
+            with self.subTest(scenario=label):
+                sync_states = {account_id: dict(preserved_state)}
+                response, statements = self._run_callback_persistence(
+                    existing_active_accounts=existing_active_accounts,
+                    account_id=account_id,
+                    sync_states=sync_states,
+                )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["status"], "connected")
+                sync_state_sql, sync_state_params = next(
+                    (sql, params)
+                    for sql, params in statements
+                    if "INSERT INTO gmail_sync_state" in sql
+                )
+                normalized_sql = " ".join(sync_state_sql.split())
+                self.assertIn("ON CONFLICT (account_id) DO NOTHING", normalized_sql)
+                self.assertNotIn("DO UPDATE", normalized_sql)
+                self.assertEqual(sync_state_params, {"account_id": account_id})
+                self.assertEqual(sync_states[account_id], preserved_state)
+
+    def test_callback_initializes_sync_state_when_no_prior_row_exists(self):
+        for label, existing_active_accounts in (
+            ("first_connection", []),
+            ("reconnect_after_local_data_deletion", []),
+        ):
+            with self.subTest(scenario=label):
+                account_id = str(uuid4())
+                sync_states = {}
+                response, _ = self._run_callback_persistence(
+                    existing_active_accounts=existing_active_accounts,
+                    account_id=account_id,
+                    sync_states=sync_states,
+                )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    sync_states[account_id],
+                    {
+                        "account_id": account_id,
+                        "history_id": None,
+                        "initial_backfill_completed": False,
+                        "last_successful_sync_at": None,
+                        "last_reconciliation_at": None,
+                        "last_error": None,
+                    },
+                )
+
+    def test_callback_rejects_different_account_without_touching_sync_state(self):
+        account_id = str(uuid4())
+        preserved_state = {
+            "account_id": account_id,
+            "history_id": "112233",
+            "initial_backfill_completed": True,
+            "last_successful_sync_at": "2026-12-03T12:00:00+00:00",
+            "last_reconciliation_at": "2026-12-03T06:00:00+00:00",
+            "last_error": None,
+        }
+        sync_states = {account_id: dict(preserved_state)}
+
+        response, statements = self._run_callback_persistence(
+            existing_active_accounts=[
+                {"id": account_id, "email_address": "primary@gmail.com"}
+            ],
+            account_id=account_id,
+            sync_states=sync_states,
+            email_address="other@gmail.com",
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            response.json(),
+            {"detail": {"status": "different_primary_gmail_account"}},
+        )
+        self.assertFalse(
+            any("INSERT INTO gmail_sync_state" in sql for sql, _ in statements)
+        )
+        self.assertEqual(sync_states[account_id], preserved_state)
+
     def test_callback_rejects_missing_binding(self):
         client = TestClient(main.app, base_url="http://127.0.0.1:8000")
         state = oauth.create_authorization_state()[0]

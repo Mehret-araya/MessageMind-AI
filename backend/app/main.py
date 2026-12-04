@@ -533,9 +533,7 @@ async def google_oauth_callback(
                         (account_id, initial_backfill_completed)
                     VALUES (:account_id, FALSE)
                     ON CONFLICT (account_id)
-                    DO UPDATE SET
-                        initial_backfill_completed = FALSE,
-                        updated_at = NOW()
+                    DO NOTHING
                     """
                 ),
                 {"account_id": account["id"]},
