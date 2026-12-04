@@ -1,5 +1,21 @@
-import { ArrowUpRight, Database, KeyRound, LockKeyhole, Shield, ShieldCheck } from "lucide-react";
-import { oauthStartUrl, type SystemHealth } from "../api/client";
+import { useCallback, useEffect, useState } from "react";
+import {
+  ArrowUpRight,
+  Database,
+  KeyRound,
+  LockKeyhole,
+  RefreshCw,
+  Shield,
+  ShieldCheck,
+} from "lucide-react";
+import {
+  fetchGoogleSyncStatus,
+  oauthStartUrl,
+  requestGoogleSync,
+  type GoogleSyncStatus,
+  type GoogleSyncStatusResult,
+  type SystemHealth,
+} from "../api/client";
 import { SectionHeading } from "../components/SectionHeading";
 import { StatusIndicator } from "../components/StatusIndicator";
 
@@ -7,7 +23,81 @@ interface SettingsPageProps {
   health: SystemHealth;
 }
 
+function formatSyncTime(value: string | null) {
+  if (!value) return "Not yet";
+  const timestamp = new Date(value);
+  return Number.isNaN(timestamp.getTime())
+    ? "Unavailable"
+    : timestamp.toLocaleString();
+}
+
+function SyncDetails({ data }: { data: GoogleSyncStatus }) {
+  if (data.status === "not_connected") {
+    return <span className="text-status">Not connected</span>;
+  }
+  return (
+    <span className="text-status">
+      {data.initialBackfillCompleted
+        ? `Connected · ${data.status}`
+        : `Connected · initial backfill ${data.status}`}
+    </span>
+  );
+}
+
 export function SettingsPage({ health }: SettingsPageProps) {
+  const [syncResult, setSyncResult] = useState<GoogleSyncStatusResult>({
+    kind: "error",
+    message: "Checking Gmail connection.",
+  });
+  const [refreshing, setRefreshing] = useState(false);
+  const [queueError, setQueueError] = useState<string | null>(null);
+
+  const refreshSyncStatus = useCallback(async (signal?: AbortSignal) => {
+    setRefreshing(true);
+    try {
+      const result = await fetchGoogleSyncStatus(signal);
+      if (!signal?.aborted) setSyncResult(result);
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === "AbortError")) {
+        setSyncResult({
+          kind: "error",
+          message: "Unable to load Gmail sync status.",
+        });
+      }
+    } finally {
+      if (!signal?.aborted) setRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void refreshSyncStatus(controller.signal);
+    const timer = window.setInterval(() => {
+      void refreshSyncStatus();
+    }, 30_000);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [refreshSyncStatus]);
+
+  async function queueSync() {
+    setQueueError(null);
+    try {
+      await requestGoogleSync();
+      await refreshSyncStatus();
+    } catch (error) {
+      setQueueError(
+        error instanceof Error
+          ? error.message
+          : "Unable to queue Gmail synchronization.",
+      );
+    }
+  }
+
+  const hasConnectedAccount =
+    syncResult.kind === "ready" && syncResult.data.status !== "not_connected";
+
   return (
     <>
       <SectionHeading
@@ -24,9 +114,19 @@ export function SettingsPage({ health }: SettingsPageProps) {
         <div className="settings-row">
           <div className="settings-row-copy">
             <strong>Account status</strong>
-            <span>The backend doesn't expose a Gmail account status endpoint.</span>
+            <span>Verified by the authenticated sync-status endpoint.</span>
           </div>
-          <span className="text-status">Not verified</span>
+          {syncResult.kind === "ready" ? (
+            <SyncDetails data={syncResult.data} />
+          ) : syncResult.kind === "session_required" ? (
+            <span className="text-status">Connect in this browser</span>
+          ) : (
+            <span className="text-status">
+              {syncResult.kind === "error"
+                ? syncResult.message
+                : "Checking"}
+            </span>
+          )}
         </div>
         <div className="settings-row">
           <div className="settings-row-copy">
@@ -45,10 +145,39 @@ export function SettingsPage({ health }: SettingsPageProps) {
         <div className="settings-row">
           <div className="settings-row-copy">
             <strong>Last synchronization</strong>
-            <span>Gmail synchronization has not been implemented.</span>
+            <span>
+              {syncResult.kind === "ready"
+                ? `Last successful sync: ${formatSyncTime(syncResult.data.lastSuccessfulSyncAt)}`
+                : "Available after connecting Gmail in this browser."}
+            </span>
           </div>
-          <span className="text-status">Unavailable</span>
+          <div className="settings-actions">
+            <button
+              className="button button-quiet"
+              type="button"
+              onClick={() => void refreshSyncStatus()}
+              disabled={refreshing}
+            >
+              <RefreshCw className={refreshing ? "spin" : ""} size={15} />
+              Refresh
+            </button>
+            <button
+              className="button button-secondary"
+              type="button"
+              onClick={() => void queueSync()}
+              disabled={!hasConnectedAccount || refreshing}
+            >
+              Sync now
+            </button>
+          </div>
         </div>
+        {syncResult.kind === "ready" &&
+          syncResult.data.lastError && (
+            <p className="settings-error">
+              Latest sync needs attention ({syncResult.data.lastError}).
+            </p>
+          )}
+        {queueError && <p className="settings-error">{queueError}</p>}
       </section>
 
       <section className="surface settings-section">
@@ -87,8 +216,8 @@ export function SettingsPage({ health }: SettingsPageProps) {
         </div>
         <div className="privacy-rule">
           <span className="rule-check"><Database size={15} /></span>
-          <div><strong>Data controls unavailable</strong><span>The backend has no retention or delete-data controls yet.</span></div>
-          <span className="rule-state rule-state-muted">Not built</span>
+          <div><strong>Data deletion requires explicit confirmation</strong><span>The API supports permanent local-data deletion; this screen does not initiate destructive actions.</span></div>
+          <span className="rule-state">Available</span>
         </div>
       </section>
     </>

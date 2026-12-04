@@ -371,6 +371,8 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .settings-row-copy { display: flex; flex-direction: column; gap: 4px; }
 .settings-row-copy strong { color: #cbd4cc; font-size: 10px; font-weight: 600; }
 .settings-row-copy span { color: #7c897f; font-size: 9px; }
+.settings-actions { display: flex; align-items: center; gap: 7px; }
+.settings-error { margin: 0; padding: 8px 0; color: #e7a59c; font-size: 9px; }
 .privacy-settings { padding-bottom: 6px; }
 .privacy-rule { display: grid; min-height: 58px; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: 10px; border-bottom: 1px solid #242c27; }
 .privacy-rule:last-child { border: 0; }
