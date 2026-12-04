@@ -1318,6 +1318,9 @@ class OAuthTransactionTests(unittest.IsolatedAsyncioTestCase):
                     "encrypted_refresh_token": "encrypted-token",
                 }]
 
+            def first(self):
+                return {"is_active": True, "encrypted_refresh_token": "encrypted-token"}
+
         class SelectResult:
             def mappings(self):
                 return AccountRows()
@@ -1342,7 +1345,7 @@ class OAuthTransactionTests(unittest.IsolatedAsyncioTestCase):
             return_value=UpdateResult()
         )
 
-        sessions = iter((select_session, update_session))
+        sessions = iter((select_session, select_session, update_session))
 
         async def fake_get_session():
             yield next(sessions)
@@ -1387,7 +1390,7 @@ class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
             return self.rows
 
         def first(self):
-            return self.first_row
+            return self.first_row or (self.rows[0] if self.rows else None)
 
     class Session:
         def __init__(
@@ -1427,7 +1430,7 @@ class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
             self.rollbacks += 1
 
     async def invoke_with_sessions(self, sessions, revoke_side_effect=None):
-        iterator = iter(sessions)
+        iterator = iter([sessions[0], *sessions])
 
         async def fake_get_session():
             yield next(iterator)
@@ -1450,8 +1453,8 @@ class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
         session = self.Session(rows=[])
         with self.assertRaises(HTTPException) as raised:
             await self.invoke_with_sessions([session])
-        self.assertEqual(raised.exception.status_code, 404)
-        self.assertEqual(raised.exception.detail, {"status": "gmail_not_connected"})
+        self.assertEqual(raised.exception.status_code, 401)
+        self.assertEqual(raised.exception.detail, {"status": "application_session_required"})
         self.assertEqual(session.rollbacks, 1)
         self.revoke_mock.assert_not_called()
 
@@ -1471,7 +1474,7 @@ class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
             session.execute_calls[0][1]["account_id"],
             self.account_id,
         )
-        self.assertEqual(session.rollbacks, 1)
+        self.assertEqual(session.rollbacks, 2)
         self.revoke_mock.assert_not_called()
 
     async def test_google_revocation_failure_preserves_local_account(self):
@@ -1493,8 +1496,23 @@ class OAuthRevocationRouteTests(unittest.IsolatedAsyncioTestCase):
             raised.exception.detail,
             {"status": "revocation_not_confirmed"},
         )
-        self.assertEqual(len(session.execute_calls), 1)
+        self.assertEqual(len(session.execute_calls), 2)
         self.assertEqual(session.commits, 1)
+
+    async def test_inactive_account_with_stored_token_can_retry_revocation(self):
+        for _ in range(2):
+            inactive = self.Session(rows=[{
+                "id": self.account_id,
+                "is_active": False,
+                "encrypted_refresh_token": "encrypted-token",
+            }])
+            with self.assertRaises(HTTPException) as raised:
+                await self.invoke_with_sessions(
+                    [inactive],
+                    revoke_side_effect=oauth.OAuthStateError("Google unavailable"),
+                )
+            self.assertEqual(raised.exception.status_code, 502)
+            self.revoke_mock.assert_called_once_with("encrypted-token")
 
     async def test_database_update_failure_after_remote_success_is_explicit(self):
         lookup = self.Session(
@@ -1622,6 +1640,27 @@ class TokenLifecycleTests(unittest.TestCase):
         with patch("app.oauth.requests.post", return_value=response):
             with self.assertRaises(oauth.OAuthStateError):
                 oauth.revoke_credentials(encrypted)
+
+    def test_revocation_accepts_only_exact_invalid_token_response(self):
+        encrypted = oauth.encrypt_refresh_token("refresh-token")
+        response = Mock(ok=False, status_code=400)
+        response.json.return_value = {"error": "invalid_token"}
+        with patch("app.oauth.requests.post", return_value=response):
+            oauth.revoke_credentials(encrypted)
+
+    def test_revocation_does_not_accept_other_google_errors_or_invalid_token_shapes(self):
+        encrypted = oauth.encrypt_refresh_token("refresh-token")
+        for status_code, payload in (
+            (400, {"error": "invalid_request"}),
+            (401, {"error": "invalid_token"}),
+            (400, {"error": ["invalid_token"]}),
+        ):
+            response = Mock(ok=False, status_code=status_code)
+            response.json.return_value = payload
+            with self.subTest(status_code=status_code, payload=payload):
+                with patch("app.oauth.requests.post", return_value=response):
+                    with self.assertRaises(oauth.OAuthStateError):
+                        oauth.revoke_credentials(encrypted)
 
     def test_revocation_timeout_is_safe_without_automatic_retry(self):
         encrypted = oauth.encrypt_refresh_token("refresh-token")
