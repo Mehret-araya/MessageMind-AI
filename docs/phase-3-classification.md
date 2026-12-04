@@ -1,4 +1,4 @@
-# Phase 3 — Rules and Local LLM Classification
+# Phase 3 — Rules and Provider-Independent AI Classification
 
 ## Status
 
@@ -54,15 +54,22 @@ freeze and acceptance evaluation.
 
 ## Provider, privacy, and cost boundary
 
-`ClassificationProvider` is replaceable, but only the local Transformers
-adapter is implemented. It loads a user-provided model directory with
+`ClassificationProvider` is replaceable, and the current implementation has
+an optional local Transformers adapter. It loads a user-provided model directory with
 `local_files_only=True`, disables remote code, requests safetensors, and runs on
 CPU. It does not download model weights. Optional model dependencies are listed
 in `backend/requirements-local-ai.txt`; they are not part of the default
 backend requirements.
 
-No external AI provider is configured or called. The monthly AI API budget
-remains $0. Logs contain only fixed failure-stage and exception-type metadata;
+No external AI provider is configured or called. This is the current
+implementation status, not a local-only policy. A free external provider may
+only be enabled if its terms explicitly prohibit training on submitted inputs,
+its documented retention period is reviewed and accepted, and its use cannot
+incur charges. The monthly AI API budget remains $0; if no provider qualifies,
+use a local model. Send only necessary email content to an approved provider;
+never send credentials, tokens, unrelated metadata, or embeddings. Embeddings
+always remain local, and one local pretrained model must be benchmarked during
+Phase 3. Logs contain only fixed failure-stage and exception-type metadata;
 they do not include email text, model output, credentials, or tokens.
 
 ## Jobs and persistence
@@ -89,9 +96,12 @@ infer a response, deadline, or completed action. The optional
 `CLASSIFICATION_MODEL_PATH` setting points to a preexisting local model, and
 `CLASSIFICATION_TIMEZONE` defaults to `UTC`. No model weights are downloaded.
 
-The project still has no Gmail synchronization service. The persistence helper
-is the atomic interface for a future readonly sync implementation, and the
-worker reconciliation catches messages that sync code has already persisted.
+Phase 1 now provides a readonly Gmail synchronization service and queue worker
+in `backend/app/gmail_sync.py` and `backend/app/gmail_sync_worker.py`. The
+service uses the existing persistence helper to atomically store synchronized
+messages and enqueue classification. Its behavior has been tested with
+synthetic Gmail responses and PostgreSQL temporary tables; no real Gmail
+synchronization has been performed.
 
 Migration 005 adds classification result/evidence columns and an active-job
 uniqueness index. It was reviewed against the live baseline schema and the
