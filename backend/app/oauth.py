@@ -247,6 +247,13 @@ def revoke_credentials(encrypted_refresh_token: str) -> None:
         )
     except RequestException as exc:
         raise OAuthStateError("Google revocation request failed") from exc
+    if response.status_code == 400:
+        try:
+            payload = response.json()
+        except (ValueError, requests.exceptions.JSONDecodeError):
+            payload = None
+        if isinstance(payload, dict) and payload.get("error") == "invalid_token":
+            return
     if not response.ok:
         raise OAuthStateError("Google rejected the OAuth revocation request")
 
