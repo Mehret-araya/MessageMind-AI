@@ -143,7 +143,7 @@ def ensure_primary_account(existing: list[dict], email_address: str) -> None:
         )
 
 
-def authenticated_account_id(request: Request):
+async def authenticated_account_id(request: Request):
     account_id = validate_app_session(
         request.cookies.get(APP_SESSION_COOKIE_NAME)
     )
@@ -152,6 +152,37 @@ def authenticated_account_id(request: Request):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"status": "application_session_required"},
         )
+    async for session in get_session():
+        try:
+            account = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT is_active, encrypted_refresh_token
+                        FROM gmail_accounts
+                        WHERE id = :account_id
+                        """
+                    ),
+                    {"account_id": account_id},
+                )
+            ).mappings().first()
+        except DATABASE_ERRORS:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"status": "database_unavailable"},
+            ) from None
+        if account is None or (
+            not account.get("is_active", True)
+            and not account.get("encrypted_refresh_token", "")
+        ):
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"status": "application_session_required"},
+            )
+        await session.rollback()
+        break
     return account_id
 
 
@@ -182,7 +213,7 @@ async def database_health_check():
 
 @app.get("/sync/google/status")
 async def google_sync_status(request: Request):
-    account_id = authenticated_account_id(request)
+    account_id = await authenticated_account_id(request)
     async for session in get_session():
         try:
             sync_status = await gmail_sync_status(session, account_id)
@@ -211,7 +242,7 @@ async def request_google_sync(request: Request):
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"status": "same_origin_request_required"},
         )
-    account_id = authenticated_account_id(request)
+    account_id = await authenticated_account_id(request)
     async for session in get_session():
         try:
             accounts = (
@@ -599,7 +630,7 @@ async def delete_local_gmail_data_endpoint(
             detail={"status": "explicit_action_header_required"},
         )
 
-    account_id = authenticated_account_id(request)
+    account_id = await authenticated_account_id(request)
     async for session in get_session():
         try:
             await delete_stored_gmail_data(session, account_id)
@@ -626,7 +657,7 @@ async def revoke_google_oauth(request: Request, response: Response):
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"status": "same_origin_request_required"},
         )
-    account_id = authenticated_account_id(request)
+    account_id = await authenticated_account_id(request)
     encrypted_refresh_token = None
 
     async for session in get_session():
