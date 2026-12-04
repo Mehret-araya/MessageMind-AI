@@ -4,7 +4,7 @@
 
 ## 1. Architecture Overview
 
-MessageMind AI uses a modular monolithic architecture with one background worker and one PostgreSQL database.
+MessageMind AI uses a modular monolithic architecture with PostgreSQL-backed background workers and one PostgreSQL database.
 
 ## 2. Main Components
 
@@ -36,10 +36,14 @@ Responsibilities:
 ### AI Processing
 Responsibilities:
 - Apply deterministic filtering rules.
-- Analyze relevant messages using a pretrained LLM.
+- Use a provider-independent interface for pretrained-model inference.
+- Use a local model if no qualifying external provider is available.
 - Extract intent, response requirements and deadlines.
 - Return structured JSON.
 - Validate extracted deadline evidence.
+- Keep embeddings local.
+
+An external API is conditional, not required. The monthly AI API budget is $0; paid use and automatic upgrades are prohibited. A free provider may only be enabled when its terms explicitly prohibit training on submitted inputs and its documented retention period has been reviewed and accepted. Send only the email content necessary for the approved request, never credentials, tokens, unrelated metadata, or embeddings. Benchmark one local pretrained model during Phase 3.
 
 ### Database — PostgreSQL + pgvector
 Responsibilities:
@@ -63,7 +67,7 @@ Responsibilities:
 3. Messages are stored in PostgreSQL.
 4. The background worker processes messages.
 5. Rules filter messages that do not need AI analysis.
-6. The LLM extracts relevant information from eligible messages.
+6. The provider-independent AI layer extracts relevant information from eligible messages using a local model or, only after approval, a qualifying free external provider.
 7. The backend validates the extracted information.
 8. The priority engine calculates current priority.
 9. The frontend displays the results.
@@ -93,9 +97,12 @@ Responsibilities:
                     +------+------+
                     |             |
                     v             v
-                 RULES          LLM API
-                    |             |
-                    +------+------+
+                 RULES     PROVIDER-INDEPENDENT
+                                AI INTERFACE
+                                /         \
+                     LOCAL PRETRAINED   APPROVED FREE
+                          MODEL          EXTERNAL API
+                                        (CONDITIONAL)
                            |
                            v
                   VALIDATED RESULTS
@@ -109,9 +116,13 @@ Responsibilities:
 
 ## 5. Security Principles
 
-- Use the minimum Gmail OAuth permission required.
-- Encrypt OAuth tokens at rest.
-- Never log message bodies or access tokens.
+- Request only the exact Gmail `gmail.readonly` OAuth scope.
+- Encrypt refresh tokens at rest.
+- Preserve OAuth state, browser binding, and PKCE protections.
+- Never log credentials, OAuth tokens, or message bodies.
+- Gmail disconnection stops synchronization but does not silently delete local messages.
+- `POST /privacy/gmail-data/delete` provides explicit user-controlled deletion of local Gmail data and associated derived records. It requires a short-lived OAuth-derived browser session, same-origin request checks, and an exact confirmation phrase. The operation preserves the inactive Gmail account row and encrypted refresh token; it does not revoke OAuth with Google. The same browser session can separately use the same-origin, account-scoped revocation endpoint to revoke Google authorization and clear that token.
+- Synchronization and classification workers coordinate with deletion so pending or in-flight jobs cannot recreate deleted records. Deletion does not contact Gmail or remove anything from the remote mailbox.
 - Keep AI processing separate from Gmail synchronization.
 - Never automatically send, delete, archive, label or mark Gmail messages as read.
 
