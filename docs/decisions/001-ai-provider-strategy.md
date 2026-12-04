@@ -1,53 +1,42 @@
 # Decision 001 — AI Provider Strategy
 
-**Status:** Accepted  
-**Phase:** 0  
+**Status:** Accepted
+**Phase:** 0
 **Date:** November 28, 2026
+**Reconciled:** December 3, 2026
 
 ## 1. Decision
 
-MessageMind AI v1 may use an external AI API, provided that the provider satisfies the privacy requirements below.
+MessageMind AI v1 uses a provider-independent AI interface. A free external AI API may be used only after its terms explicitly prohibit training on submitted inputs and its documented data-retention period has been reviewed and accepted. The monthly AI API budget remains **$0 USD**; paid use and automatic upgrades are prohibited.
 
-## 2. Privacy Requirements
+If no provider satisfies the privacy requirements and can be used without charge, use a local model. This is a conditional provider policy, not a strict local-only policy.
 
-Before selecting an external provider:
+## 2. External Provider Requirements
 
-- Its API terms must explicitly state that submitted inputs are not used for model training.
-- Its data-retention period must be documented and reviewed.
-- The retention policy must be acceptable before the provider is approved.
+Before enabling an external provider:
 
-Only the following information may be sent to the AI provider:
+- Confirm its terms explicitly prohibit model training on submitted inputs.
+- Document, review, and accept its data-retention period.
+- Verify the selected plan and quota cannot incur charges.
+- Keep the provider behind the provider-independent interface.
 
-- Message subject
-- Sender
-- Message body
-- Limited thread context (up to five relevant prior messages)
+Send only the email content necessary for the specific approved request. Subject, sender, body, and up to five relevant earlier messages are permitted only when needed; this is a limit, not a requirement to send every field. Never send Gmail access or refresh tokens, OAuth credentials, unrelated metadata, or embeddings.
 
-Never send:
+## 3. Local Model and Embeddings
 
-- Gmail access tokens
-- Gmail refresh tokens
-- OAuth credentials
-- Unrelated email metadata
+- Benchmark one local pretrained model during Phase 3 against the approved development and frozen evaluation datasets.
+- If no external provider qualifies, use a local model.
+- Keep all embeddings local, regardless of the selected LLM.
+- Do not claim local model accuracy or performance until the benchmark has actually been run and reviewed.
 
-## 3. Provider-Independent Architecture
+## 4. Current Status
 
-The AI layer must be designed so that the external provider can be replaced without redesigning the application.
+No external provider has been selected, reviewed, approved, or configured. The current backend implements an optional local Transformers adapter; that implementation fact does not change the conditional policy above. No provider terms or model evaluation are claimed as reviewed or complete.
 
-## 4. Local Model Evaluation
+## 5. Consequences
 
-During Phase 3, one local model will be tested against the same development and frozen evaluation datasets used for the external model.
+- The AI layer can switch providers without redesigning the application.
+- External email processing remains disabled until all provider and zero-cost conditions are satisfied.
+- If no qualifying free provider is available, classification must use the local-model path or safe rules fallback.
 
-If the local model meets the project's acceptance targets, switching to local-only AI processing may be considered.
-
-## 5. Embeddings
-
-All embeddings must remain local, regardless of which LLM is selected.
-
-## 6. Consequences
-
-- No external provider is approved until its privacy and retention terms are reviewed.
-- Provider-specific implementation must remain isolated behind a common interface.
-- Local model evaluation is required during Phase 3.
-
-**Final decision:** External AI API is permitted conditionally for v1. Local model evaluation is planned for Phase 3.
+**Final decision:** A qualifying free external AI API is permitted conditionally. The API budget is $0, embeddings remain local, and one local pretrained model will be benchmarked in Phase 3.
