@@ -452,6 +452,8 @@ async def gmail_sync_status(session, account_id: UUID) -> dict[str, Any]:
             """
             SELECT
                 account.id::text AS account_id,
+                account.is_active,
+                (account.encrypted_refresh_token <> '') AS credentials_stored,
                 state.initial_backfill_completed,
                 state.last_successful_sync_at,
                 state.last_reconciliation_at,
@@ -469,8 +471,7 @@ async def gmail_sync_status(session, account_id: UUID) -> dict[str, Any]:
                 ORDER BY created_at DESC, id DESC
                 LIMIT 1
             ) AS job ON TRUE
-            WHERE account.is_active = TRUE
-              AND account.id = :account_id
+            WHERE account.id = :account_id
             ORDER BY account.connected_at DESC
             LIMIT 2
             """
@@ -481,6 +482,7 @@ async def gmail_sync_status(session, account_id: UUID) -> dict[str, Any]:
     if not rows:
         return {
             "status": "not_connected",
+            "credentials_stored": False,
             "initial_backfill_completed": False,
             "last_successful_sync_at": None,
             "last_reconciliation_at": None,
@@ -489,11 +491,23 @@ async def gmail_sync_status(session, account_id: UUID) -> dict[str, Any]:
     if len(rows) > 1:
         raise GmailSyncError("multiple_active_accounts_not_supported", retryable=False)
     row = rows[0]
+    is_active = row.get("is_active", True)
+    credentials_stored = bool(row.get("credentials_stored", False))
+    if not is_active:
+        return {
+            "status": "not_connected",
+            "credentials_stored": credentials_stored,
+            "initial_backfill_completed": False,
+            "last_successful_sync_at": None,
+            "last_reconciliation_at": None,
+            "last_error": None,
+        }
     error_code = row["last_error"] or row["job_error"]
     if error_code is not None and error_code not in SYNC_ERROR_CODES:
         error_code = "sync_failed"
     return {
         "status": row["job_status"] or "idle",
+        "credentials_stored": credentials_stored,
         "initial_backfill_completed": bool(row["initial_backfill_completed"]),
         "last_successful_sync_at": row["last_successful_sync_at"],
         "last_reconciliation_at": row["last_reconciliation_at"],
