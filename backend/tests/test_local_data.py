@@ -206,6 +206,16 @@ class FakeRelationalSession:
                     or row["is_active"]
                 )
             )
+        if sql.startswith("SELECT is_active, encrypted_refresh_token"):
+            account_id = parameters["account_id"]
+            return FakeResult(
+                {
+                    "is_active": row["is_active"],
+                    "encrypted_refresh_token": row["encrypted_refresh_token"],
+                }
+                for row in self.state["accounts"]
+                if row["id"] == account_id
+            )
         if "JOIN gmail_messages AS message" in sql:
             message_id = parameters["message_id"]
             return FakeResult(
@@ -223,6 +233,16 @@ class FakeRelationalSession:
                 for column_name in self.state["analysis_columns"]
             )
         if sql.startswith("UPDATE gmail_accounts"):
+            if "encrypted_refresh_token" in parameters:
+                for account in self.state["accounts"]:
+                    if (
+                        account["id"] == parameters["id"]
+                        and account["encrypted_refresh_token"]
+                        == parameters["encrypted_refresh_token"]
+                    ):
+                        account["encrypted_refresh_token"] = ""
+                        account["is_active"] = False
+                        return FakeResult([{"id": account["id"]}])
             for account in self.state["accounts"]:
                 if account["id"] == parameters["account_id"]:
                     account["is_active"] = False
@@ -644,6 +664,35 @@ class LocalGmailDataDeletionRouteTests(unittest.TestCase):
         )
         self.assertEqual(session.state, original_state)
         self.assertGreaterEqual(session.rollbacks, 1)
+
+    def test_fully_revoked_account_rejects_signed_session(self):
+        client, session, account_id, _ = self.make_request()
+        account = next(row for row in session.state["accounts"] if row["id"] == account_id)
+        account["is_active"] = False
+        account["encrypted_refresh_token"] = ""
+
+        response = client.get("/sync/google/status")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.json(),
+            {"detail": {"status": "application_session_required"}},
+        )
+
+    def test_local_deletion_then_revocation_uses_same_browser_session(self):
+        client, session, account_id, _ = self.make_request()
+        deleted = self.post_delete(client)
+        with patch.object(main, "revoke_credentials") as revoke:
+            revoked = client.post(
+                "/oauth/google/revoke",
+                headers={"Origin": FRONTEND_ORIGIN},
+            )
+
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(revoked.status_code, 200)
+        revoke.assert_called_once_with("encrypted-refresh-token")
+        account = next(row for row in session.state["accounts"] if row["id"] == account_id)
+        self.assertEqual(account["encrypted_refresh_token"], "")
 
 
 if __name__ == "__main__":
