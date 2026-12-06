@@ -143,7 +143,11 @@ def ensure_primary_account(existing: list[dict], email_address: str) -> None:
         )
 
 
-async def authenticated_account_id(request: Request):
+async def authenticated_account_id(
+    request: Request,
+    *,
+    allow_inactive_with_credentials: bool = False,
+):
     account_id = validate_app_session(
         request.cookies.get(APP_SESSION_COOKIE_NAME)
     )
@@ -174,7 +178,10 @@ async def authenticated_account_id(request: Request):
             ) from None
         if account is None or (
             not account.get("is_active", True)
-            and not account.get("encrypted_refresh_token", "")
+            and not (
+                allow_inactive_with_credentials
+                and account.get("encrypted_refresh_token", "")
+            )
         ):
             await session.rollback()
             raise HTTPException(
@@ -657,7 +664,10 @@ async def revoke_google_oauth(request: Request, response: Response):
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"status": "same_origin_request_required"},
         )
-    account_id = await authenticated_account_id(request)
+    account_id = await authenticated_account_id(
+        request,
+        allow_inactive_with_credentials=True,
+    )
     encrypted_refresh_token = None
 
     async for session in get_session():
