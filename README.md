@@ -58,33 +58,31 @@ MessageMind-AI/
 
 ## Current Development Status
 
-Implementation is in progress; this repository is **not ready for production
-deployment**.
+**Audit date: December 6, 2026.** The repository has substantial backend and
+frontend implementation, but it is **not ready for production deployment or
+real mailbox sync**. Phase completion requires live/configuration gates as well
+as code.
 
-- Phase 0 decisions, read-only OAuth code, encrypted refresh-token storage, and
-browser-session protections are implemented. The current OAuth account cannot
-be verified because PostgreSQL is unavailable in this environment.
-- Phase 1 Gmail synchronization, background queueing, retry/recovery, and
-status APIs are implemented and covered by synthetic tests. Real Gmail sync
-has not been verified.
-- The React + TypeScript frontend builds. Settings can show authenticated sync
-status and queue a sync; inbox, message detail, manual state, and VIP APIs/UI
-are still incomplete.
-- Phase 3 classification is partial. Migration 005, frozen evaluation data,
-local model weights, and measured evaluation results are outstanding.
-- Phase 2 evaluation datasets and Phase 5 personalization are not implemented.
-- A Docker Compose VPS stack has been added for Caddy HTTPS, the backend,
-  frontend, and PostgreSQL. It has not been built or started because Docker is
-  unavailable in the current environment. A public hostname, Google redirect
-  registration, schema preflight, and encrypted-backup setup are still needed.
-- Live PostgreSQL connection checks fail in the current environment.
-  Container and live database behavior therefore have not been verified.
+- Phase 0 OAuth protections and Phase 1 Gmail sync logic are implemented and
+  have mocked coverage. The configured database health check is currently
+  unavailable, the account and live schema cannot be verified, and no real
+  Gmail synchronization was performed in this audit.
+- The React + TypeScript app builds. Dashboard health checks and Settings sync
+  status/queue actions are connected. Inbox, message detail, action-state, VIP
+  management, disconnect, and local-deletion controls are not implemented in
+  the UI; unavailable pages do not fabricate records.
+- Phase 2 datasets are absent. Phase 3 rules, worker, provider interface, and
+  evaluator exist, but no project accuracy results are available. Migration
+  005's current application state could not be checked because PostgreSQL is
+  unavailable. Phase 5 personalization is not implemented.
+- Current checks: 150 backend tests ran: 138 passed and 12 PostgreSQL
+  integration tests skipped; the frontend production build passed; `pip check`
+  passed. The frontend has no test script. Browser automation was unavailable.
+- Compose syntax validated with a temporary process-only `APP_DOMAIN` value;
+  the actual domain is not configured. Docker is not running in this
+  environment.
 
-See [the VPS deployment guide](docs/deployment.md). Do not treat passing unit
-tests or a successful frontend build as deployment approval. Complete the
-documented OAuth, database/migration, dataset, API/UI, and public-hostname
-gates first. The approved $0 AI API budget and Gmail `gmail.readonly` scope
-remain in force.
+See the [full project audit](docs/project-audit.md), [development progress](docs/development-progress.md), and [VPS deployment guide](docs/deployment.md). Passing tests or a frontend build does not establish deployment readiness. The $0 AI API budget and Gmail `gmail.readonly` scope remain in force.
 
 ## Development Principle
 
