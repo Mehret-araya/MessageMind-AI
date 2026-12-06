@@ -679,6 +679,19 @@ class LocalGmailDataDeletionRouteTests(unittest.TestCase):
             {"detail": {"status": "application_session_required"}},
         )
 
+    def test_inactive_account_with_stored_token_cannot_access_sync_status(self):
+        client, session, account_id, _ = self.make_request()
+        account = next(row for row in session.state["accounts"] if row["id"] == account_id)
+        account["is_active"] = False
+
+        response = client.get("/sync/google/status")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.json(),
+            {"detail": {"status": "application_session_required"}},
+        )
+
     def test_local_deletion_then_revocation_uses_same_browser_session(self):
         client, session, account_id, _ = self.make_request()
         deleted = self.post_delete(client)
