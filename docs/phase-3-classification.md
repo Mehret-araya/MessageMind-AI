@@ -10,11 +10,12 @@ frozen-dataset evaluation harness are implemented in `backend/app/`.
 No frozen evaluation datasets or pretrained model weights are currently
 available in the repository or backend environment. Therefore, project
 accuracy, latency, and resource targets have not been measured. Migration
-`database/migrations/005_classification_results.sql` remains unapplied pending
-explicit rollout approval. A read-only live catalog check confirmed the
-baseline tables are present, migration 005 columns/index are absent, and no
-active or duplicate classification jobs exist. The worker detects the missing
-schema and pauses without claiming jobs.
+`database/migrations/005_classification_results.sql` is present in source. Its
+current live application state could not be verified in the December 6, 2026
+audit because PostgreSQL was unavailable. A historical read-only catalog check
+found the migration columns/index absent at that time. The worker detects the
+required schema and pauses without claiming jobs until it is present. Migration
+application remains an explicit rollout operation.
 
 ## Classification contract
 
