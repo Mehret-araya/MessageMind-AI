@@ -1,6 +1,6 @@
 # MessageMind AI — Project Roadmap
 
-**Last updated:** December 3, 2026
+**Last updated:** December 6, 2026
 
 **Current phase:** Phase 0 — Definitions, policy, and OAuth
 
@@ -12,12 +12,12 @@ Build a personal, read-only Gmail assistant that synchronizes recent email, iden
 
 | Phase | Goal | Status |
 |---|---|---|
-| 0 — Definitions, policy, and OAuth | Settle project rules, privacy requirements, and verified Gmail authorization. | In progress; the user reports successful authorization, but the current account cannot be independently checked because PostgreSQL is unavailable. |
-| 1 — Gmail synchronization and database | Connect Gmail read-only, store messages, and synchronize reliably. | Partial; synchronization code, authenticated queue/status APIs, and mocked/PostgreSQL temporary-schema tests exist, but real Gmail synchronization has not been run. |
-| 2 — Evaluation datasets | Create and label development and frozen evaluation datasets. | Not started. |
-| 3 — Rules + LLM | Implement and evaluate classification behind a provider-independent interface. | Partial implementation; frozen-data evaluation and runtime integration remain blocked on prerequisites. |
-| 4 — State model and dashboard | Build the urgency engine and React interface. | Partial; React shell and authenticated sync controls exist, but inbox/detail/state/VIP APIs and UI remain incomplete. |
-| 5 — Personalization | Evaluate retrieval-based personalization using local embeddings. | Not started. |
+| 0 — Definitions, policy, and OAuth | Settle project rules, privacy requirements, and verified Gmail authorization. | **Partial.** Decisions and OAuth protections are implemented and tested. Current database health, connected-account state, and current OAuth configuration could not be independently verified; provider privacy review is outstanding. |
+| 1 — Gmail synchronization and database | Connect Gmail read-only, store messages, and synchronize reliably. | **Partial.** Backfill, history sync, queue/retry/recovery, persistence, and status code have mocked coverage. No real Gmail sync was performed; current PostgreSQL health is unavailable and database integration tests are skipped without a dedicated test URL. |
+| 2 — Evaluation datasets | Create and label development and frozen evaluation datasets. | **Not started.** No project datasets or frozen labels are present. |
+| 3 — Rules + LLM | Implement and evaluate classification behind a provider-independent interface. | **Partial.** Rules, a provider protocol, optional local adapter, worker, evidence checks, and evaluator exist. No frozen datasets, model weights, or project evaluation results are available. Migration 005's current database state could not be verified. |
+| 4 — State model and dashboard | Build the urgency engine and React interface. | **Partial.** Dashboard shell, health display, and Settings sync status/queue are connected. Inbox and VIP are unavailable placeholders; message, detail, action-state, and VIP APIs/UI are absent. |
+| 5 — Personalization | Evaluate retrieval-based personalization using local embeddings. | **Not started.** No embedding storage or retrieval implementation exists. |
 
 ## Settled Decisions
 
@@ -58,12 +58,12 @@ Phase 0 remains incomplete until the current reported account state and OAuth co
 
 - Initial PostgreSQL schema and Docker Compose configuration exist.
 - A minimal FastAPI application and its dependencies exist.
-- The user reports successful OAuth authorization with `gmail.readonly`; account verification could not be completed because the current database connection was refused.
+- The user previously reported successful OAuth authorization with `gmail.readonly`; current account verification could not be completed because the database health query returned unavailable on December 6, 2026.
 - Phase 1 now includes an explicit sync-queue endpoint, encrypted-token refresh use, 90-day backfill, paginated Gmail History API updates, daily reconciliation, expired-history recovery, retry/status handling, and idempotent message/thread persistence connected to classification jobs. Verification used synthetic Gmail responses and PostgreSQL temporary tables only; no real Gmail request was made.
-- The React frontend builds. Settings can read authenticated sync status and queue a sync. Inbox, message detail, action-state, and VIP data remain unavailable until their APIs and UI are implemented.
-- Phase 3 includes a provider-independent interface and an optional local model adapter/evaluator; no external provider is configured or enabled. The approved policy still permits a qualifying free provider conditionally. Migration 005 remains unapplied; no frozen datasets or local model weights are available, so no project evaluation results exist. Explicit local data deletion is implemented and supports both the baseline schema and the optional classification-evidence columns. See [Phase 3 notes](phase-3-classification.md) and [development progress](development-progress.md).
-- A parameterized Docker Compose VPS stack now defines Caddy HTTPS, backend, frontend, and PostgreSQL services. It has not been built or started because Docker is unavailable; a public hostname, Google redirect registration, schema preflight, and encrypted-backup plan remain. The live database connection was refused during the latest audit, so this checkout is not yet deployment-ready. See [the VPS deployment guide](deployment.md).
+- The React frontend production build passes. Settings can read authenticated sync status and queue a sync. Inbox and VIP pages are placeholders; message detail, action-state, VIP data, disconnect, and deletion controls are not available in the UI.
+- Phase 3 includes rules, a provider-independent interface, an optional local adapter, worker, and evaluator; no external provider is enabled. No frozen datasets, local model weights, or project evaluation results are available. Migration 005 exists in source, but the current live schema could not be checked. Local deletion is implemented and mocked-tested; it was not run against application data. See [Phase 3 notes](phase-3-classification.md) and [development progress](development-progress.md).
+- Compose syntax validates with a temporary process-only `APP_DOMAIN` placeholder. No real domain is configured. Docker is not running; no containers were built or started. The configured database health check returned unavailable. This checkout is not deployment-ready. See [the VPS deployment guide](deployment.md) and [the full project audit](project-audit.md).
 
 ## Next Step
 
-Restore PostgreSQL availability, independently verify the user-reported active OAuth account, and complete the remaining Phase 0 review before starting a real mailbox sync. No provider-specific review is claimed; complete one before enabling an external provider. Explicit local-data deletion is implemented but has not been run against the application database; PostgreSQL integration tests were skipped without a dedicated test database. Real Gmail synchronization and Phase 3 classification have not been verified. Select a deployment target before adding production container/proxy configuration. Keep the AI API budget at $0.
+Restore PostgreSQL availability and verify the current OAuth account/configuration before any real mailbox sync. Complete the Phase 0 privacy review. Create and freeze Phase 2 datasets before evaluating Phase 3; then implement missing Phase 4 APIs/UI and Phase 5 personalization. Configure the deployment hostname and encrypted backup plan. Keep the AI API budget at $0.
