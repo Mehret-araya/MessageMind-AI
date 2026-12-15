@@ -329,6 +329,27 @@ class FakeRelationalSession:
                         row[message_column] = None
                         row[text_column] = None
             return FakeResult()
+        if "AS credentials_stored" in sql and "FROM gmail_accounts AS account" in sql:
+            account = next(
+                (
+                    row for row in self.state["accounts"]
+                    if row["id"] == parameters["account_id"]
+                ),
+                None,
+            )
+            if account is None:
+                return FakeResult()
+            return FakeResult([{
+                "account_id": str(account["id"]),
+                "is_active": account["is_active"],
+                "credentials_stored": bool(account["encrypted_refresh_token"]),
+                "initial_backfill_completed": False,
+                "last_successful_sync_at": None,
+                "last_reconciliation_at": None,
+                "last_error": None,
+                "job_status": None,
+                "job_error": None,
+            }])
         if sql.startswith("DELETE FROM gmail_threads"):
             self.state["threads"] = [
                 row
@@ -679,18 +700,54 @@ class LocalGmailDataDeletionRouteTests(unittest.TestCase):
             {"detail": {"status": "application_session_required"}},
         )
 
-    def test_inactive_account_with_stored_token_cannot_access_sync_status(self):
+    def test_inactive_account_with_stored_token_can_access_safe_sync_status(self):
         client, session, account_id, _ = self.make_request()
         account = next(row for row in session.state["accounts"] if row["id"] == account_id)
         account["is_active"] = False
+        session.original_state = copy.deepcopy(session.state)
 
         response = client.get("/sync/google/status")
 
-        self.assertEqual(response.status_code, 401)
-        self.assertEqual(
-            response.json(),
-            {"detail": {"status": "application_session_required"}},
-        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            "status": "not_connected",
+            "credentials_stored": True,
+            "initial_backfill_completed": False,
+            "last_successful_sync_at": None,
+            "last_reconciliation_at": None,
+            "last_error": None,
+        })
+        self.assertNotIn("encrypted-refresh-token", response.text)
+        self.assertEqual(session.state["accounts"][0]["id"], account_id)
+
+    def test_delete_failed_revoke_then_safe_status_and_revoke_retry(self):
+        client, session, account_id, _ = self.make_request()
+        deleted = self.post_delete(client)
+
+        with patch.object(main, "revoke_credentials", side_effect=main.OAuthStateError("Google unavailable")) as revoke:
+            failed = client.post(
+                "/oauth/google/revoke",
+                headers={"Origin": FRONTEND_ORIGIN},
+            )
+        self.assertEqual(failed.status_code, 502)
+        revoke.assert_called_once_with("encrypted-refresh-token")
+
+        status_response = client.get("/sync/google/status")
+        self.assertEqual(status_response.status_code, 200)
+        self.assertEqual(status_response.json()["status"], "not_connected")
+        self.assertTrue(status_response.json()["credentials_stored"])
+        self.assertNotIn("encrypted-refresh-token", status_response.text)
+
+        with patch.object(main, "revoke_credentials") as retry:
+            retried = client.post(
+                "/oauth/google/revoke",
+                headers={"Origin": FRONTEND_ORIGIN},
+            )
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(retried.status_code, 200)
+        retry.assert_called_once_with("encrypted-refresh-token")
+        account = next(row for row in session.state["accounts"] if row["id"] == account_id)
+        self.assertEqual(account["encrypted_refresh_token"], "")
 
     def test_local_deletion_then_revocation_uses_same_browser_session(self):
         client, session, account_id, _ = self.make_request()

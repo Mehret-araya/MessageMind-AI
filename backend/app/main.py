@@ -220,7 +220,10 @@ async def database_health_check():
 
 @app.get("/sync/google/status")
 async def google_sync_status(request: Request):
-    account_id = await authenticated_account_id(request)
+    account_id = await authenticated_account_id(
+        request,
+        allow_inactive_with_credentials=True,
+    )
     async for session in get_session():
         try:
             sync_status = await gmail_sync_status(session, account_id)
