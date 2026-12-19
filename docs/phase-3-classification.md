@@ -7,9 +7,12 @@ strict structured output validation, source-bound evidence, relative-date
 interpretation, bounded retries, sanitized dead-letter handling, and a
 frozen-dataset evaluation harness are implemented in `backend/app/`.
 
-No frozen evaluation datasets or pretrained model weights are currently
-available in the repository or backend environment. Therefore, project
-accuracy, latency, and resource targets have not been measured. Migration
+The repository now contains a checksum-frozen, entirely synthetic benchmark at
+`backend/evaluation/synthetic_classification_v1.jsonl`. It covers the supported
+topic labels and separate response, deadline, and priority labels. It is a
+smoke/regression benchmark, not a representative estimate of performance on
+real mail. No pretrained model weights are included. Therefore, accuracy on
+real mail and model latency/resource targets have not been measured. Migration
 `database/migrations/005_classification_results.sql` is present in source. Its
 current live application state could not be verified in the December 6, 2026
 audit because PostgreSQL was unavailable. A historical read-only catalog check
@@ -113,15 +116,29 @@ the application schema or apply migration 005.
 ## Frozen evaluation
 
 The evaluator accepts newline-delimited JSON cases with `input` as a
-`MessageContext` and `expected` containing `priority`,
+`MessageContext` and `expected` containing `topic_category`, `priority`,
 `response_requirement`, `deadline_type`, and timezone-aware `deadline_at` (or
 `null`). It checks the complete file's SHA-256 and rejects duplicate target
-message IDs. Dataset construction, thread-level train/evaluation separation,
-label review, freeze approval, and checksum custody belong to Phase 2; no email
-examples or claimed benchmark results are included here.
+message IDs. It reports topic macro precision/recall/F1, priority accuracy and
+urgent precision/recall/F1, response accuracy and required-response F1, and
+deadline detection accuracy/precision/recall/F1 plus exact-match accuracy.
+The topic baseline is a separate deterministic function and does not alter
+priority or response decisions. Priority metrics are evaluated at each
+message's timestamp so the frozen results do not drift as calendar time passes.
+Topic is not persisted: the current database schema has no topic column, and
+no migration was added.
 
-After a reviewed frozen dataset and local model are available, run from
-`backend`:
+Run the deterministic baseline from `backend` without a model:
+
+```powershell
+python -m app.evaluation `
+  --dataset evaluation/synthetic_classification_v1.jsonl `
+  --sha256 (Get-Content evaluation/synthetic_classification_v1.sha256) `
+  --rules-only
+```
+
+After a reviewed local model is available, evaluate it on the same frozen data
+without downloading model weights:
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.evaluation `
