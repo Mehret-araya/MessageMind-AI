@@ -175,6 +175,13 @@ class MessageAPIEndpointTests(unittest.TestCase):
         page_call = next(call for call in session.calls if "classification_source AS classification_source" in call[0])
         for sql, parameters in (count_call, page_call):
             self.assertIn("message.account_id = :account_id", sql)
+            # asyncpg/PostgreSQL cannot infer the types of optional NULL binds
+            # used in IS NULL expressions unless the query casts them.
+            self.assertIn("CAST(:priority AS TEXT) IS NULL", sql)
+            self.assertIn("CAST(:response_requirement AS TEXT) IS NULL", sql)
+            self.assertIn("CAST(:reply_status AS TEXT) IS NULL", sql)
+            self.assertIn("CAST(:unread AS BOOLEAN) IS NULL", sql)
+            self.assertIn("CAST(:search AS TEXT) IS NULL", sql)
             self.assertEqual(parameters["account_id"], account_id)
             self.assertEqual(parameters["priority"], "URGENT")
             self.assertEqual(parameters["response_requirement"], "Required")
