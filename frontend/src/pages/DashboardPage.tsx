@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useState } from "react";
 import {
   ArrowUpRight,
   CalendarClock,
@@ -10,11 +11,17 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { SystemHealth } from "../api/client";
-import { oauthStartUrl } from "../api/client";
+import {
+  fetchDashboardStats,
+  fetchInboxMessages,
+  oauthStartUrl,
+  type ApiDataResult,
+  type DashboardStats,
+  type InboxPage,
+  type SystemHealth,
+} from "../api/client";
 import { SectionHeading } from "../components/SectionHeading";
 import { StatusIndicator } from "../components/StatusIndicator";
-import { UnavailablePanel } from "../components/UnavailablePanel";
 
 interface DashboardPageProps {
   health: SystemHealth;
@@ -22,12 +29,7 @@ interface DashboardPageProps {
   refreshing: boolean;
 }
 
-const metrics = [
-  { label: "Total emails", icon: Inbox, note: "Waiting for Gmail sync" },
-  { label: "Urgent", icon: ArrowUpRight, note: "Requires message data" },
-  { label: "Needs a reply", icon: Reply, note: "Requires message data" },
-  { label: "Upcoming deadlines", icon: CalendarClock, note: "Requires message data" },
-];
+type LoadState<T> = { kind: "loading" } | ApiDataResult<T>;
 
 function formatCheckedAt(date: Date | null) {
   if (!date) return "Not checked yet";
@@ -37,11 +39,67 @@ function formatCheckedAt(date: Date | null) {
   })}`;
 }
 
+function formatDate(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? "Date unavailable"
+    : date.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
+}
+
+function DataAccessMessage({ message }: { message: string }) {
+  return (
+    <div className="data-state" role="status">
+      <p>{message}</p>
+      <a className="button button-secondary" href={oauthStartUrl}>
+        Connect in this browser
+      </a>
+    </div>
+  );
+}
+
 export function DashboardPage({
   health,
   onRefresh,
   refreshing,
 }: DashboardPageProps) {
+  const [stats, setStats] = useState<LoadState<DashboardStats>>({ kind: "loading" });
+  const [preview, setPreview] = useState<LoadState<InboxPage>>({ kind: "loading" });
+
+  const loadDashboard = useCallback(async (signal?: AbortSignal) => {
+    setStats({ kind: "loading" });
+    setPreview({ kind: "loading" });
+    const [statsResult, inboxResult] = await Promise.all([
+      fetchDashboardStats(signal),
+      fetchInboxMessages({ limit: 5, offset: 0 }, signal),
+    ]);
+    if (!signal?.aborted) {
+      setStats(statsResult);
+      setPreview(inboxResult);
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadDashboard(controller.signal);
+    return () => controller.abort();
+  }, [loadDashboard]);
+
+  const refresh = () => {
+    onRefresh();
+    void loadDashboard();
+  };
+
+  const metricItems = stats.kind === "ready"
+    ? [
+        { label: "Total emails", value: stats.data.totalMessages, icon: Inbox, note: `${stats.data.uniqueThreads} conversations` },
+        { label: "Urgent", value: stats.data.urgentMessages, icon: ArrowUpRight, note: "Needs attention" },
+        { label: "Needs a reply", value: stats.data.needsReply, icon: Reply, note: "Still open" },
+        { label: "Upcoming deadlines", value: stats.data.upcomingDeadlines, icon: CalendarClock, note: "Evidence-backed" },
+        { label: "Classified", value: stats.data.classifiedMessages, icon: CheckCheck, note: `${stats.data.unclassifiedMessages} unclassified` },
+        { label: "Unread", value: stats.data.unreadMessages, icon: Inbox, note: "Read-only Gmail state" },
+      ]
+    : [];
+
   return (
     <>
       <SectionHeading
@@ -52,10 +110,10 @@ export function DashboardPage({
           <button
             className="button button-quiet"
             type="button"
-            onClick={onRefresh}
-            disabled={refreshing}
+            onClick={refresh}
+            disabled={refreshing || stats.kind === "loading"}
           >
-            <RefreshCw className={refreshing ? "spin" : ""} size={15} />
+            <RefreshCw className={refreshing || stats.kind === "loading" ? "spin" : ""} size={15} />
             Refresh status
           </button>
         }
@@ -70,12 +128,7 @@ export function DashboardPage({
             MessageMind brings important messages, clear next steps, and real
             deadlines into one thoughtful view.
           </p>
-          <a
-            className="button button-primary"
-            href={oauthStartUrl}
-            target="_blank"
-            rel="noreferrer"
-          >
+          <a className="button button-primary" href={oauthStartUrl}>
             Authorize Gmail
             <ArrowUpRight size={16} />
           </a>
@@ -94,16 +147,21 @@ export function DashboardPage({
       </section>
 
       <section className="metric-grid" aria-label="Inbox overview">
-        {metrics.map(({ label, icon: Icon, note }) => (
+        {stats.kind === "ready" && metricItems.map(({ label, value, icon: Icon, note }) => (
           <article className="metric-card" key={label}>
             <div className="metric-card-top">
               <span className="metric-icon"><Icon size={17} /></span>
-              <span className="metric-dash" aria-label="Unavailable">—</span>
+              <span className="metric-value">{value.toLocaleString()}</span>
             </div>
             <h3>{label}</h3>
             <p>{note}</p>
           </article>
         ))}
+        {stats.kind === "loading" && <p className="data-state" role="status">Loading inbox statistics…</p>}
+        {stats.kind === "session_required" && (
+          <DataAccessMessage message="Your browser session expired. Connect Gmail in this browser to view your statistics." />
+        )}
+        {stats.kind === "error" && <p className="data-state" role="alert">{stats.message}</p>}
       </section>
 
       <div className="dashboard-grid">
@@ -117,14 +175,32 @@ export function DashboardPage({
               Open inbox <ChevronRight size={15} />
             </Link>
           </div>
-          <UnavailablePanel
-            compact
-            title="Your inbox is waiting"
-            description="MessageMind doesn't have a message-list API yet. No sample emails are shown."
-          />
+          {preview.kind === "loading" ? (
+            <p className="data-state" role="status">Loading recent messages…</p>
+          ) : preview.kind === "session_required" ? (
+            <p className="data-state">Connect Gmail in this browser to view messages.</p>
+          ) : preview.kind === "error" ? (
+            <p className="data-state" role="alert">{preview.message}</p>
+          ) : preview.data.items.length === 0 ? (
+            <p className="data-state">No messages match the current inbox.</p>
+          ) : (
+            <ul className="dashboard-message-list">
+              {preview.data.items.map((message) => (
+                <li key={message.id}>
+                  <span className="dashboard-message-copy">
+                    <strong>{message.subject || "(No subject)"}</strong>
+                    <small>{message.sender} · {formatDate(message.receivedAt)}</small>
+                  </span>
+                  <span className={`priority-label priority-label-${(message.urgency || "normal").toLowerCase()}`}>
+                    {message.urgency || "Unclassified"}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
           <div className="preview-footer">
             <span><CheckCheck size={14} /> Gmail stays read-only</span>
-            <span>Message data not connected</span>
+            <span>Message content stays private</span>
           </div>
         </section>
 
@@ -149,8 +225,10 @@ export function DashboardPage({
             </div>
             <div className="system-status-row">
               <span className="system-status-icon gmail-icon"><span /></span>
-              <span className="system-status-copy"><strong>Gmail account</strong><small>Account status API not available</small></span>
-              <span className="text-status">Not verified</span>
+              <span className="system-status-copy"><strong>Gmail account</strong><small>Authenticated sync status</small></span>
+              {stats.kind === "session_required"
+                ? <span className="text-status">Reconnect required</span>
+                : <span className="text-status">Read-only</span>}
             </div>
           </div>
           <div className="system-card-footer">
@@ -166,22 +244,18 @@ export function DashboardPage({
             <div><span className="eyebrow">STAY AHEAD</span><h2>Upcoming deadlines</h2></div>
             <CalendarClock className="heading-decoration" size={18} />
           </div>
-          <UnavailablePanel
-            compact
-            title="No deadline feed yet"
-            description="Deadlines will appear here once messages and analysis are available through the API."
-          />
+          <p className="data-state">
+            {stats.kind === "ready"
+              ? `${stats.data.upcomingDeadlines.toLocaleString()} upcoming deadlines across your messages.`
+              : "Deadline statistics are loading."}
+          </p>
         </section>
         <section className="surface lower-card">
           <div className="surface-heading">
             <div><span className="eyebrow">RECENTLY</span><h2>Activity</h2></div>
             <Clock3 className="heading-decoration" size={18} />
           </div>
-          <UnavailablePanel
-            compact
-            title="Nothing to report"
-            description="Recent sync and review activity aren't exposed by the backend yet."
-          />
+          <p className="data-state">Recent activity is not available yet.</p>
         </section>
       </div>
     </>
