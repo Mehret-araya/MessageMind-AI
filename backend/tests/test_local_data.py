@@ -394,6 +394,21 @@ class AppSessionTests(unittest.TestCase):
         self.assertIsNone(validate_app_session(token + "tampered", now=1001))
         self.assertIsNone(validate_app_session("malformed", now=1001))
 
+    def test_signed_session_survives_restart_and_page_refresh_until_expiry(self):
+        account_id = uuid4()
+        token = create_app_session(account_id, now=1000)
+
+        # Session validation has no process-local state, so a new backend worker
+        # using the same configured signing key can validate this cookie.
+        self.assertEqual(validate_app_session(token, now=1001), account_id)
+        self.assertEqual(
+            validate_app_session(token, now=1000 + 12 * 60 * 60),
+            account_id,
+        )
+        self.assertIsNone(
+            validate_app_session(token, now=1000 + APP_SESSION_TTL_SECONDS)
+        )
+
 
 class LocalGmailDataDeletionTests(unittest.IsolatedAsyncioTestCase):
     async def test_deletes_account_data_and_preserves_unrelated_data_and_credentials(self):
@@ -719,6 +734,15 @@ class LocalGmailDataDeletionRouteTests(unittest.TestCase):
         })
         self.assertNotIn("encrypted-refresh-token", response.text)
         self.assertEqual(session.state["accounts"][0]["id"], account_id)
+
+    def test_session_status_remains_available_across_page_refresh_requests(self):
+        client, _, _, _ = self.make_request()
+
+        first = client.get("/sync/google/status")
+        refreshed = client.get("/sync/google/status")
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(refreshed.status_code, 200)
 
     def test_delete_failed_revoke_then_safe_status_and_revoke_retry(self):
         client, session, account_id, _ = self.make_request()
