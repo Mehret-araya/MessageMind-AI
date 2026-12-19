@@ -265,6 +265,11 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .metric-dash { color: #dce5dc; font: 600 23px/1 Inter, "Segoe UI", sans-serif; }
 .metric-card h3 { margin: 13px 0 4px; color: #d8e0d9; font-size: 11px; font-weight: 600; }
 .metric-card p { margin: 0; color: #748077; font-size: 9px; }
+.metric-value { color: #e1e9e1; font: 600 22px/1 Inter, "Segoe UI", sans-serif; }
+.data-state { display: flex; min-height: 90px; flex-direction: column; align-items: center; justify-content: center; gap: 10px; margin: 0; padding: 18px; color: #8e9a91; text-align: center; font-size: 10px; line-height: 1.6; }
+.data-state p { margin: 0; }
+.metric-grid > .data-state { grid-column: 1 / -1; }
+.metric-grid > .data-state[role="alert"] { color: #e7a59c; }
 
 .dashboard-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(300px, 0.85fr); gap: 14px; margin-top: 16px; }
 .surface { border: 1px solid var(--border); border-radius: 13px; background: linear-gradient(145deg, #191f1b, #171c19); }
@@ -295,6 +300,13 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .unavailable-copy p { margin: 0; color: #849087; font-size: 10px; line-height: 1.65; }
 .unavailable-compact .unavailable-copy p { font-size: 9px; }
 .preview-footer, .system-card-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 12px; border-top: 1px solid var(--border-soft); color: #78847b; font-size: 8px; }
+.dashboard-message-list { margin: 10px 0 13px; padding: 0; list-style: none; }
+.dashboard-message-list li { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 2px; border-bottom: 1px solid var(--border-soft); }
+.dashboard-message-list li:last-child { border-bottom: 0; }
+.dashboard-message-copy { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
+.dashboard-message-copy strong, .dashboard-message-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dashboard-message-copy strong { color: #d9e2da; font-size: 10px; font-weight: 600; }
+.dashboard-message-copy small { color: #7f8c82; font-size: 8px; }
 .preview-footer span:first-child, .system-card-footer span:first-child { display: inline-flex; align-items: center; gap: 5px; }
 .preview-footer svg { color: #9dc895; }
 
@@ -337,13 +349,31 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .filter-chip { display: inline-flex; height: 27px; align-items: center; gap: 6px; padding: 0 9px; color: #7e8a81; border: 1px solid transparent; border-radius: 6px; background: transparent; font-size: 9px; }
 .filter-chip-active { color: #a8d8a1; border-color: #324335; background: #202a22; }
 .filter-chip:disabled { opacity: 0.75; }
+.inbox-select-label select, .reply-filter select { min-height: 32px; padding: 0 9px; color: #aeb9af; border: 1px solid #2b342e; border-radius: 7px; background: #141916; font-size: 9px; }
+.unread-filter { display: inline-flex; align-items: center; gap: 6px; color: #9aa69c; font-size: 9px; white-space: nowrap; }
+.unread-filter input { accent-color: var(--green); }
+.reply-filter { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; color: #78867c; }
 .priority-dot { width: 6px; height: 6px; border-radius: 50%; }
 .priority-urgent { background: #e78980; }
 .priority-normal { background: #e8ba70; }
 .priority-low { background: #82988a; }
-.filter-unavailable { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; color: #69756c; font-size: 8px; }
-.inbox-empty { min-height: 355px; display: grid; place-items: center; padding: 20px; }
-.inbox-empty .unavailable-panel { max-width: 460px; }
+.inbox-results { min-height: 220px; }
+.message-list { display: grid; gap: 9px; margin: 0; padding: 13px 16px; list-style: none; }
+.message-card { min-width: 0; padding: 14px 15px; border: 1px solid #2a332d; border-radius: 10px; background: #151a17; }
+.message-card-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; }
+.message-card-main { display: flex; min-width: 0; flex-direction: column; gap: 5px; }
+.message-card-main strong { overflow-wrap: anywhere; color: #e0e8e0; font-size: 11px; font-weight: 600; }
+.message-sender { overflow-wrap: anywhere; color: #91a096; font-size: 9px; }
+.message-card-heading time { flex: 0 0 auto; color: #7c897f; font-size: 8px; }
+.message-card-details { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; margin-top: 12px; color: #8c998f; font-size: 8px; }
+.priority-label { flex: 0 0 auto; padding: 4px 7px; border: 1px solid #3a463c; border-radius: 6px; background: #1c251e; font-size: 8px; font-weight: 600; }
+.priority-label-urgent { color: #e89a8e; border-color: #533530; background: #2d211e; }
+.priority-label-normal { color: #e8ba70; }
+.priority-label-low { color: #9aa99c; }
+.unread-label { color: #a8d8a1; }
+.inbox-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--border-soft); color: #89968c; font-size: 9px; }
+.inbox-pagination > div { display: flex; align-items: center; gap: 10px; }
+.inbox-pagination .button { min-height: 30px; font-size: 9px; }
 .inbox-disclaimer { display: flex; align-items: center; gap: 12px; margin-top: 13px; color: #78847b; font-size: 9px; }
 .inbox-disclaimer .read-only-badge { font-size: 8px; }
 .mini-lock { width: 8px; height: 7px; border: 1px solid #a7d7ad; border-radius: 2px; }
@@ -444,11 +474,15 @@ button:disabled, input:disabled { cursor: not-allowed; }
   .lower-card .unavailable-compact { min-height: 100px; }
   .app-footer { flex-wrap: wrap; padding: 14px 17px 20px; font-size: 7px; }
   .app-footer > span:nth-child(2) { display: none; }
-  .inbox-toolbar { padding: 11px; }
-  .inbox-toolbar > .button { font-size: 0; }
-  .filter-row { overflow-x: auto; padding: 0 10px; }
-  .filter-unavailable { display: none; }
-  .inbox-empty { min-height: 290px; }
+  .inbox-toolbar { flex-wrap: wrap; padding: 11px; }
+  .search-field { flex-basis: 100%; }
+  .reply-filter { margin-left: 0; }
+  .filter-row { flex-wrap: wrap; padding: 7px 10px; }
+  .message-list { padding: 9px; }
+  .message-card { padding: 11px; }
+  .message-card-heading { flex-direction: column; gap: 7px; }
+  .inbox-pagination { align-items: flex-start; flex-direction: column; }
+  .inbox-pagination > div { width: 100%; justify-content: space-between; }
   .inbox-disclaimer { align-items: flex-start; flex-direction: column; gap: 7px; }
   .vip-information { padding: 14px; }
   .vip-list-surface { padding: 16px 14px; }
