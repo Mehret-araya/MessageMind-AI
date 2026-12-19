@@ -5,7 +5,7 @@ import logging
 from typing import Literal
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -59,6 +59,24 @@ logger = logging.getLogger("uvicorn.error")
 DATABASE_ERRORS = (SQLAlchemyError, OSError)
 DELETE_LOCAL_GMAIL_DATA_CONFIRMATION = "DELETE MY LOCAL GMAIL DATA"
 DELETE_LOCAL_GMAIL_DATA_ACTION = "delete-local-gmail-data"
+MESSAGE_FILTERS_SQL = """
+    message.account_id = :account_id
+    AND (:priority IS NULL OR analysis.priority = :priority)
+    AND (
+        :response_requirement IS NULL
+        OR analysis.response_requirement = :response_requirement
+    )
+    AND (
+        :reply_status IS NULL
+        OR COALESCE(action.completion_status, 'Open') = :reply_status
+    )
+    AND (:unread IS NULL OR message.is_unread = :unread)
+    AND (
+        :search IS NULL
+        OR message.sender_email ILIKE :search
+        OR COALESCE(message.subject, '') ILIKE :search
+    )
+"""
 
 
 class LocalGmailDataDeletionRequest(BaseModel):
@@ -223,6 +241,138 @@ async def database_health_check():
     return {
         "status": "healthy",
         "database": "available",
+    }
+
+
+@app.get("/dashboard/stats")
+async def dashboard_statistics(request: Request):
+    account_id = await authenticated_account_id(request)
+    query = text(
+        """
+        SELECT
+            COUNT(*) AS total_messages,
+            COUNT(DISTINCT message.thread_id) AS unique_threads,
+            COUNT(*) FILTER (
+                WHERE analysis.classification_source IN ('rules', 'local')
+            ) AS classified_messages,
+            COUNT(*) FILTER (
+                WHERE analysis.classification_source IS NULL
+            ) AS unclassified_messages,
+            COUNT(*) FILTER (
+                WHERE analysis.priority = 'URGENT'
+            ) AS urgent_messages,
+            COUNT(*) FILTER (
+                WHERE analysis.response_requirement = 'Required'
+                  AND COALESCE(action.completion_status, 'Open') = 'Open'
+            ) AS needs_reply,
+            COUNT(*) FILTER (
+                WHERE analysis.deadline_at >= NOW()
+                  AND COALESCE(action.completion_status, 'Open')
+                      NOT IN ('Replied', 'Done', 'Not applicable')
+            ) AS upcoming_deadlines,
+            COUNT(*) FILTER (WHERE message.is_unread = TRUE) AS unread_messages
+        FROM gmail_messages AS message
+        LEFT JOIN message_analysis AS analysis
+          ON analysis.message_id = message.id
+        LEFT JOIN message_action_states AS action
+          ON action.message_id = message.id
+        WHERE message.account_id = :account_id
+        """
+    )
+    async for session in get_session():
+        try:
+            row = (await session.execute(query, {"account_id": account_id})).mappings().one()
+        except DATABASE_ERRORS:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"status": "database_unavailable"},
+            ) from None
+        break
+    return {key: int(value or 0) for key, value in row.items()}
+
+
+@app.get("/messages")
+async def list_messages(
+    request: Request,
+    priority: Literal["URGENT", "NORMAL", "LOW"] | None = None,
+    response_requirement: Literal["Required", "Not required", "Unclear"] | None = None,
+    reply_status: Literal["Open", "Replied", "Done", "Not applicable"] | None = None,
+    unread: bool | None = None,
+    q: str | None = Query(default=None, min_length=1, max_length=200),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    account_id = await authenticated_account_id(request)
+    search = f"%{q.strip()}%" if q and q.strip() else None
+    parameters = {
+        "account_id": account_id,
+        "priority": priority,
+        "response_requirement": response_requirement,
+        "reply_status": reply_status,
+        "unread": unread,
+        "search": search,
+    }
+    count_query = text(
+        f"""
+        SELECT COUNT(*) AS total
+        FROM gmail_messages AS message
+        LEFT JOIN message_analysis AS analysis
+          ON analysis.message_id = message.id
+        LEFT JOIN message_action_states AS action
+          ON action.message_id = message.id
+        WHERE {MESSAGE_FILTERS_SQL}
+        """
+    )
+    messages_query = text(
+        f"""
+        SELECT
+            message.id::text AS id,
+            message.sender_email AS sender,
+            message.subject,
+            message.received_at,
+            message.is_unread,
+            analysis.classification_source AS classification_source,
+            analysis.classification_confidence AS classification_confidence,
+            analysis.response_requirement,
+            analysis.deadline_type,
+            analysis.deadline_at,
+            analysis.priority AS urgency,
+            COALESCE(action.completion_status, 'Open') AS reply_status
+        FROM gmail_messages AS message
+        LEFT JOIN message_analysis AS analysis
+          ON analysis.message_id = message.id
+        LEFT JOIN message_action_states AS action
+          ON action.message_id = message.id
+        WHERE {MESSAGE_FILTERS_SQL}
+        ORDER BY message.received_at DESC, message.id DESC
+        LIMIT :limit OFFSET :offset
+        """
+    )
+    async for session in get_session():
+        try:
+            total = (
+                await session.execute(count_query, parameters)
+            ).mappings().one()["total"]
+            rows = (
+                await session.execute(
+                    messages_query,
+                    {**parameters, "limit": limit, "offset": offset},
+                )
+            ).mappings().all()
+        except DATABASE_ERRORS:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"status": "database_unavailable"},
+            ) from None
+        break
+    return {
+        "items": [dict(row) for row in rows],
+        "total": int(total),
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(rows) < total,
     }
 
 
