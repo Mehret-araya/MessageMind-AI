@@ -61,20 +61,26 @@ DELETE_LOCAL_GMAIL_DATA_CONFIRMATION = "DELETE MY LOCAL GMAIL DATA"
 DELETE_LOCAL_GMAIL_DATA_ACTION = "delete-local-gmail-data"
 MESSAGE_FILTERS_SQL = """
     message.account_id = :account_id
-    AND (:priority IS NULL OR analysis.priority = :priority)
     AND (
-        :response_requirement IS NULL
-        OR analysis.response_requirement = :response_requirement
+        CAST(:priority AS TEXT) IS NULL
+        OR analysis.priority = CAST(:priority AS TEXT)
     )
     AND (
-        :reply_status IS NULL
-        OR COALESCE(action.completion_status, 'Open') = :reply_status
+        CAST(:response_requirement AS TEXT) IS NULL
+        OR analysis.response_requirement = CAST(:response_requirement AS TEXT)
     )
-    AND (:unread IS NULL OR message.is_unread = :unread)
     AND (
-        :search IS NULL
-        OR message.sender_email ILIKE :search
-        OR COALESCE(message.subject, '') ILIKE :search
+        CAST(:reply_status AS TEXT) IS NULL
+        OR COALESCE(action.completion_status, 'Open') = CAST(:reply_status AS TEXT)
+    )
+    AND (
+        CAST(:unread AS BOOLEAN) IS NULL
+        OR message.is_unread = CAST(:unread AS BOOLEAN)
+    )
+    AND (
+        CAST(:search AS TEXT) IS NULL
+        OR message.sender_email ILIKE CAST(:search AS TEXT)
+        OR COALESCE(message.subject, '') ILIKE CAST(:search AS TEXT)
     )
 """
 
