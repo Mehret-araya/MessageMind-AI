@@ -9,7 +9,7 @@ from .config import settings
 
 
 APP_SESSION_COOKIE_NAME = "messagemind_session"
-APP_SESSION_TTL_SECONDS = 900
+APP_SESSION_TTL_SECONDS = 24 * 60 * 60
 _SESSION_DOMAIN = b"messagemind-browser-session-v1"
 
 
