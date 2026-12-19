@@ -72,4 +72,63 @@ describe("authenticated API client", () => {
 
     expect(await fetchInboxMessages()).toEqual({ kind: "session_required" });
   });
+
+  it("maps the backend inbox metadata response without exposing extra fields", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      status: 200,
+      ok: true,
+      json: async () => ({
+        items: [{
+          id: "message-1",
+          sender: "sender@example.test",
+          subject: "Synthetic subject",
+          received_at: "2026-01-02T03:04:05+00:00",
+          is_unread: true,
+          classification_source: "rules",
+          classification_confidence: 0.9,
+          response_requirement: "Required",
+          deadline_type: null,
+          deadline_at: null,
+          urgency: "URGENT",
+          reply_status: "Open",
+          body_text: "must not be copied into the UI model",
+        }],
+        total: 1,
+        limit: 25,
+        offset: 0,
+        has_more: false,
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await fetchInboxMessages();
+
+    expect(result).toEqual({
+      kind: "ready",
+      data: {
+        items: [{
+          id: "message-1",
+          sender: "sender@example.test",
+          subject: "Synthetic subject",
+          receivedAt: "2026-01-02T03:04:05+00:00",
+          isUnread: true,
+          classificationSource: "rules",
+          classificationConfidence: 0.9,
+          responseRequirement: "Required",
+          deadlineType: null,
+          deadlineAt: null,
+          urgency: "URGENT",
+          replyStatus: "Open",
+        }],
+        total: 1,
+        limit: 25,
+        offset: 0,
+        hasMore: false,
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/messages?limit=25&offset=0",
+      expect.objectContaining({ credentials: "include" }),
+    );
+  });
 });
