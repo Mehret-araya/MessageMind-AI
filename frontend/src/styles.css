@@ -495,3 +495,98 @@ button:disabled, input:disabled { cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
+
+/* Readability pass: keep the existing dark green palette while bringing all
+   interactive and supporting text to comfortable, consistent sizes. */
+:root { font-size: 16px; }
+body { min-width: 320px; line-height: 1.55; }
+.brand-caption, .nav-section-label, .eyebrow { font-size: 12px; }
+.workspace-copy strong, .privacy-card strong, .nav-link, .sidebar-health,
+.sidebar-help, .breadcrumb, .read-only-badge, .section-heading p,
+.button, .welcome-kicker, .visual-chip, .metric-card h3, .metric-card p,
+.data-state, .surface-heading h2, .text-link, .unavailable-copy h3,
+.unavailable-copy p, .preview-footer, .system-card-footer,
+.dashboard-message-copy strong, .dashboard-message-copy small,
+.system-status-copy strong, .system-status-copy small, .status-indicator,
+.text-status, .app-footer, .search-field input, .filter-chip,
+.inbox-select-label select, .reply-filter select, .unread-filter,
+.message-card-main strong, .message-sender, .message-card-heading time,
+.message-card-details, .priority-label, .inbox-pagination,
+.inbox-pagination .button, .inbox-disclaimer, .vip-information h2,
+.vip-information p, .count-unavailable, .vip-categories,
+.settings-section-heading h2, .settings-section-heading p,
+.settings-row-copy strong, .settings-row-copy span, .settings-error,
+.privacy-rule strong, .privacy-rule > div > span, .rule-state {
+  line-height: 1.5;
+}
+.workspace-copy strong, .nav-link, .sidebar-health, .sidebar-help,
+.breadcrumb, .settings-row-copy strong, .settings-row-copy span,
+.system-status-copy strong { font-size: 14px; }
+.privacy-card strong, .privacy-card p, .welcome-copy > p,
+.welcome-footnote, .visual-chip, .metric-card h3, .metric-card p,
+.data-state, .text-link, .unavailable-copy p, .preview-footer,
+.system-card-footer, .dashboard-message-copy small,
+.system-status-copy small, .status-indicator, .text-status,
+.app-footer, .message-sender, .message-card-heading time,
+.message-card-details, .inbox-pagination, .inbox-disclaimer,
+.vip-information p, .vip-categories, .settings-section-heading p,
+.settings-row-copy span, .settings-error, .privacy-rule > div > span,
+.rule-state { font-size: 13px; }
+.read-only-badge, .button { font-size: 14px; }
+.button { min-height: 42px; padding-right: 16px; padding-left: 16px; }
+.nav-link { min-height: 46px; }
+.section-heading p { font-size: 15px; }
+.welcome-kicker { font-size: 12px; }
+.welcome-copy > p { font-size: 16px; }
+.welcome-footnote { font-size: 13px; }
+.metric-card h3 { font-size: 15px; }
+.metric-card p { color: #9aa69c; }
+.metric-value { font-size: 28px; }
+.data-state { font-size: 15px; }
+.surface-heading h2 { font-size: 18px; }
+.dashboard-message-copy strong { font-size: 15px; }
+.system-status-copy strong { font-size: 14px; }
+.search-field { min-height: 44px; }
+.search-field input { font-size: 15px; }
+.filter-chip { min-height: 40px; padding-right: 12px; padding-left: 12px; font-size: 14px; }
+.inbox-select-label select, .reply-filter select { min-height: 40px; font-size: 14px; }
+.unread-filter { font-size: 14px; }
+.message-card { padding: 17px 18px; }
+.message-card-main strong { font-size: 16px; }
+.message-sender, .message-card-heading time { font-size: 14px; }
+.message-card-details { gap: 9px 14px; font-size: 14px; }
+.priority-label { padding: 5px 9px; font-size: 12px; }
+.inbox-pagination { padding: 15px 18px; font-size: 14px; }
+.inbox-pagination .button { min-height: 40px; font-size: 14px; }
+.inbox-disclaimer { font-size: 13px; }
+.vip-information h2, .settings-section-heading h2 { font-size: 18px; }
+.settings-section-heading p, .settings-row-copy span,
+.privacy-rule > div > span { color: #a1ada3; }
+.settings-row-copy strong, .privacy-rule strong { font-size: 15px; }
+.settings-error { font-size: 14px; }
+.privacy-rule strong { font-size: 14px; }
+.settings-row { min-height: 72px; }
+.settings-section { padding: 22px 24px 8px; }
+.surface, .metric-card { border-radius: 16px; }
+.message-card { border-radius: 12px; }
+button, a, input, select { touch-action: manipulation; }
+
+@media (max-width: 760px) {
+  .nav-link { min-height: 42px; padding: 0 12px; font-size: 14px; }
+  .read-only-badge { font-size: 12px; }
+  .section-heading h1 { font-size: 28px; }
+  .section-heading p { font-size: 14px; }
+  .welcome-copy > p { font-size: 15px; }
+  .metric-card h3 { font-size: 14px; }
+  .metric-card p { font-size: 12px; }
+  .status-indicator { font-size: 12px; }
+  .app-footer { font-size: 12px; }
+  .inbox-toolbar { gap: 9px; }
+  .filter-row { gap: 6px; }
+  .message-card { padding: 14px; }
+  .settings-section { padding: 18px 16px 6px; }
+  .settings-row { align-items: flex-start; flex-direction: column; justify-content: center; padding: 12px 0; }
+  .settings-row .button { min-height: 40px; padding: 0 12px; font-size: 13px; }
+  .privacy-rule { grid-template-columns: 24px minmax(0, 1fr); padding: 10px 0; }
+  .privacy-rule .rule-state { grid-column: 2; }
+}
