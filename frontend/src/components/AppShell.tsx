@@ -61,7 +61,6 @@ export function AppShell({ health }: AppShellProps) {
             >
               <Icon size={18} strokeWidth={1.8} />
               <span>{label}</span>
-              {label === "Inbox" && <span className="nav-soon">API soon</span>}
             </NavLink>
           ))}
 
