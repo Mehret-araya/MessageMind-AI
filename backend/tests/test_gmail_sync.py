@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -205,10 +206,22 @@ class FakeSessionFactory:
         return FakeSessionContext(self.session)
 
 
-def make_http_error(status_code):
+def make_http_error(status_code, reason=None):
+    content = b"synthetic response detail"
+    if reason is not None:
+        content = json.dumps({
+            "error": {
+                "code": status_code,
+                "message": "PRIVATE GOOGLE RESPONSE MESSAGE",
+                "errors": [{
+                    "reason": reason,
+                    "message": "PRIVATE GOOGLE DETAIL",
+                }],
+            },
+        }).encode("utf-8")
     return HttpError(
         httplib2.Response({"status": str(status_code)}),
-        b"synthetic response detail",
+        content,
     )
 
 
@@ -491,8 +504,53 @@ class GmailSynchronizerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(raised.exception.retryable, retryable)
                 self.assertNotIn("synthetic response detail", str(raised.exception))
 
+    async def test_common_gmail_http_errors_get_safe_categories_and_retry_rules(self):
+        synchronizer, _, _, _ = self.make_sync(FakeGmailService())
+        cases = (
+            (403, "accessNotConfigured", "gmail_api_disabled", False),
+            (403, "insufficientPermissions", "gmail_insufficient_permissions", False),
+            (429, "userRateLimitExceeded", "gmail_api_rate_limited", True),
+            (503, "backendError", "gmail_api_server_error", True),
+        )
+
+        for status_code, reason, error_code, retryable in cases:
+            with self.subTest(status_code=status_code, reason=reason):
+                with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+                    with self.assertRaises(GmailSyncError) as raised:
+                        await synchronizer._execute(
+                            FakeRequest(
+                                error=make_http_error(status_code, reason=reason)
+                            )
+                        )
+                self.assertEqual(raised.exception.code, error_code)
+                self.assertEqual(raised.exception.retryable, retryable)
+                output = "\n".join(logs.output)
+                self.assertIn(f"status={status_code}", output)
+                self.assertIn(f"reason={reason}", output)
+                self.assertNotIn("PRIVATE GOOGLE", output)
+                self.assertNotIn("PRIVATE GOOGLE", str(raised.exception))
+
 
 class GmailSyncFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_status_exposes_only_known_gmail_api_error_categories(self):
+        account_id = uuid4()
+
+        class StatusSession:
+            async def execute(self, statement, parameters=None):
+                return FakeMappingResult([{
+                    "is_active": True,
+                    "credentials_stored": True,
+                    "initial_backfill_completed": False,
+                    "last_successful_sync_at": None,
+                    "last_reconciliation_at": None,
+                    "last_error": "gmail_api_disabled",
+                    "job_status": "failed",
+                    "job_error": None,
+                }])
+
+        result = await gmail_sync_status(StatusSession(), account_id)
+        self.assertEqual(result["last_error"], "gmail_api_disabled")
+
     async def test_inactive_status_reports_stored_credentials_without_sync_fields(self):
         account_id = uuid4()
 
@@ -600,6 +658,36 @@ class GmailSyncFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("gmail_api_unavailable", output)
         self.assertNotIn("refresh-token", output)
         self.assertEqual(session.calls[1][1]["status"], "pending")
+
+    async def test_categorized_retry_error_is_persisted_and_remains_retryable(self):
+        session = self.Session()
+        job = GmailSyncJob(
+            job_id=str(uuid4()),
+            account_id=str(uuid4()),
+            mode="manual",
+            attempts=1,
+            max_attempts=5,
+            worker_id="worker-1",
+        )
+
+        await fail_gmail_sync_job(
+            session,
+            job,
+            GmailSyncError("gmail_api_rate_limited", retryable=True),
+            retry_base_seconds=10,
+        )
+
+        update_calls = [parameters for _, parameters in session.calls]
+        self.assertTrue(any(
+            call.get("error_code") == "gmail_api_rate_limited"
+            and call.get("retryable") is True
+            for call in update_calls
+        ))
+        job_update = next(
+            parameters for sql, parameters in session.calls
+            if "UPDATE background_jobs" in sql
+        )
+        self.assertEqual(job_update["status"], "pending")
 
     async def test_enqueue_sync_job_uses_account_identity_and_deduplicates(self):
         class EnqueueSession(self.Session):
