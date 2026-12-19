@@ -27,9 +27,11 @@ from app.classification import (
     ReadStatus,
     ResponseRequirement,
     ReviewFlag,
+    TopicCategory,
     _parse_deadline,
     _parse_model_output,
     calculate_priority,
+    classify_topic,
     classify_message,
     classify_with_retries,
     prepare_context,
@@ -139,6 +141,35 @@ class StaticProvider:
 
 
 class ClassificationRuleTests(unittest.TestCase):
+    def test_topic_classes_are_separate_from_action_and_priority(self):
+        examples = (
+            ("Scholarship application", TopicCategory.SCHOLARSHIP_OPPORTUNITY),
+            ("Internship interview invitation", TopicCategory.INTERNSHIP_JOB),
+            ("Course registration", TopicCategory.UNIVERSITY_EDUCATION),
+            ("Dinner invitation", TopicCategory.PERSONAL),
+            ("Weekly newsletter", TopicCategory.NEWSLETTER_PROMOTION),
+            ("Security alert: new device sign-in", TopicCategory.SECURITY_ALERT),
+        )
+        for subject, expected_topic in examples:
+            with self.subTest(subject=subject):
+                context = make_context("A fictional note without an action.")
+                context = context.model_copy(update={"subject": subject})
+                self.assertEqual(classify_topic(context), expected_topic)
+                result = asyncio.run(classify_message(context, None))
+                self.assertEqual(result.response_requirement, ResponseRequirement.UNCLEAR)
+                self.assertEqual(result.priority, Priority.LOW)
+
+    def test_topic_classifier_does_not_use_quoted_only_evidence(self):
+        context = make_context("> Scholarship application deadline is Friday.\nA short note.")
+        context = context.model_copy(update={"subject": "A short note"})
+        self.assertEqual(classify_topic(context), TopicCategory.UNCLEAR)
+
+    def test_topic_classifier_uses_unclear_for_conflicting_topics(self):
+        context = make_context(
+            "A fictional university class schedule is included in this weekly newsletter."
+        )
+        self.assertEqual(classify_topic(context), TopicCategory.UNCLEAR)
+
     def test_explicit_reply_request_is_classified_without_a_model(self):
         context = make_context(
             "Please reply to confirm.",
@@ -460,6 +491,35 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(DatasetValidationError):
                 load_frozen_dataset(path, "0" * 64)
 
+    async def test_frozen_synthetic_benchmark_checks_checksum_and_reports_metrics(self):
+        root = Path(__file__).resolve().parents[1] / "evaluation"
+        dataset = root / "synthetic_classification_v1.jsonl"
+        checksum = (root / "synthetic_classification_v1.sha256").read_text().strip()
+        cases = load_frozen_dataset(dataset, checksum)
+        self.assertEqual(len(cases), 13)
+        self.assertEqual(
+            {case.expected.topic_category for case in cases},
+            set(TopicCategory),
+        )
+
+        report = await evaluate_local_dataset(cases, None)
+
+        self.assertEqual(report.topic_accuracy, 1.0)
+        self.assertEqual(report.topic_macro_f1, 1.0)
+        self.assertAlmostEqual(report.priority_accuracy, 7 / 13)
+        self.assertAlmostEqual(report.response_accuracy, 2 / 13)
+        self.assertAlmostEqual(report.deadline_detection_accuracy, 7 / 13)
+        self.assertAlmostEqual(report.deadline_exact_match_accuracy, 7 / 13)
+        self.assertEqual(report.urgent_f1, 0.0)
+        self.assertEqual(report.response_f1, 0.0)
+        self.assertEqual(report.deadline_f1, 0.0)
+        self.assertEqual(report.dataset_records, 13)
+        self.assertEqual(report.failed_records, 0)
+        self.assertIsNotNone(report.urgent_f1)
+        self.assertIsNotNone(report.response_f1)
+        self.assertIsNotNone(report.deadline_f1)
+        self.assertIsNotNone(report.deadline_detection_accuracy)
+
     async def test_metrics_runner_reports_all_required_fields(self):
         urgent_context = make_context("Please reply within 20 hours.")
         expected_deadline, _ = _parse_deadline(
@@ -506,6 +566,10 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.low_accuracy, 1.0)
         self.assertEqual(report.response_f1, 1.0)
         self.assertEqual(report.deadline_exact_match_accuracy, 1.0)
+        self.assertEqual(report.topic_accuracy, 1.0)
+        self.assertEqual(report.priority_accuracy, 1.0)
+        self.assertEqual(report.response_accuracy, 1.0)
+        self.assertEqual(report.deadline_detection_accuracy, 1.0)
         self.assertEqual(report.invented_deadline_count, 0)
         self.assertIsNotNone(report.mean_latency_ms)
         self.assertIsNotNone(report.median_latency_ms)
