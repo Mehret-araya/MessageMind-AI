@@ -79,7 +79,7 @@ A configurable retention period may be introduced in a future version.
 
 The explicit local deletion endpoint and transactional operation are implemented
 in `backend/app/main.py` and `backend/app/local_data.py`. The OAuth callback
-issues a 15-minute signed, HttpOnly browser session in
+issues a 24-hour signed, HttpOnly browser session in
 `backend/app/session_auth.py`; deletion also requires same-origin and explicit
 confirmation checks. Tests cover account isolation, associated-data cleanup,
 worker race handling, idempotency, authorization, confirmation, and rollback
