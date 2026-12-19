@@ -31,6 +31,19 @@ function formatSyncTime(value: string | null) {
     : timestamp.toLocaleString();
 }
 
+const SYNC_ERROR_MESSAGES: Record<string, string> = {
+  gmail_api_disabled:
+    "Enable the Gmail API in the Google Cloud project used by this app.",
+  gmail_insufficient_permissions:
+    "Gmail rejected the read-only permission. Reconnect the account to grant Gmail read-only access.",
+  gmail_api_rate_limited:
+    "Google reported a Gmail API rate or quota limit.",
+  gmail_api_server_error:
+    "Google's Gmail API returned a server error. The sync worker will retry.",
+  gmail_api_rejected:
+    "Gmail rejected the request for an unclassified reason. Check the sanitized backend diagnostic.",
+};
+
 function SyncDetails({ data }: { data: GoogleSyncStatus }) {
   if (data.status === "not_connected") {
     return <span className="text-status">Not connected</span>;
@@ -174,7 +187,8 @@ export function SettingsPage({ health }: SettingsPageProps) {
         {syncResult.kind === "ready" &&
           syncResult.data.lastError && (
             <p className="settings-error">
-              Latest sync needs attention ({syncResult.data.lastError}).
+              {SYNC_ERROR_MESSAGES[syncResult.data.lastError] ??
+                "Latest sync needs attention. Check the sanitized backend diagnostic."}
             </p>
           )}
         {queueError && <p className="settings-error">{queueError}</p>}
