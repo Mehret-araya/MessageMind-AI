@@ -763,6 +763,23 @@ class GmailSyncRouteTests(unittest.TestCase):
             {"detail": {"status": "same_origin_request_required"}},
         )
 
+    def test_cors_allows_configured_frontend_with_credentials(self):
+        response = TestClient(main.app).options(
+            "/sync/google",
+            headers={
+                "Origin": main.settings.frontend_origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "accept",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.headers["access-control-allow-origin"],
+            main.settings.frontend_origin,
+        )
+        self.assertEqual(response.headers["access-control-allow-credentials"], "true")
+
     def test_sync_endpoint_reports_disconnected_account(self):
         session = self.RouteSession([])
         account_id = uuid4()
