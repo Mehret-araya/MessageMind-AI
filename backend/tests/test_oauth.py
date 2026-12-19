@@ -717,6 +717,9 @@ class OAuthBrowserFlowTests(unittest.TestCase):
         session_cookie = cookies[main.APP_SESSION_COOKIE_NAME]
         self.assertTrue(session_cookie["httponly"])
         self.assertEqual(session_cookie["samesite"], "strict")
+        self.assertEqual(session_cookie["path"], "/")
+        self.assertEqual(session_cookie["domain"], "")
+        self.assertFalse(session_cookie["secure"])
         self.assertEqual(
             session_cookie["max-age"],
             str(main.APP_SESSION_TTL_SECONDS),
