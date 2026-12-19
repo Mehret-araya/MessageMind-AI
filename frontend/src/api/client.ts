@@ -51,6 +51,7 @@ export async function fetchGoogleSyncStatus(
   try {
     response = await fetch(`${apiBaseUrl}/sync/google/status`, {
       headers: { Accept: "application/json" },
+      credentials: "include",
       signal,
     });
   } catch {
@@ -100,6 +101,7 @@ export async function requestGoogleSync(): Promise<
     response = await fetch(`${apiBaseUrl}/sync/google`, {
       method: "POST",
       headers: { Accept: "application/json" },
+      credentials: "include",
     });
   } catch {
     throw new Error("Unable to contact the backend.");
@@ -128,6 +130,7 @@ export async function requestGoogleSync(): Promise<
 async function checkEndpoint(path: string, signal: AbortSignal) {
   const response = await fetch(`${apiBaseUrl}${path}`, {
     headers: { Accept: "application/json" },
+    credentials: "include",
     signal,
   });
   if (!response.ok) return false;
