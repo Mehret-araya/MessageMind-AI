@@ -1,10 +1,12 @@
 import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
+import json
 from email.header import decode_header, make_header
 from email.message import Message
 from email.utils import getaddresses, parseaddr
 from html.parser import HTMLParser
+import logging
 from typing import Any
 from uuid import UUID
 
@@ -26,6 +28,38 @@ from .oauth import OAuthConfigurationError, OAuthStateError, refresh_credentials
 INITIAL_BACKFILL_QUERY = "newer_than:90d"
 GMAIL_PAGE_SIZE = 500
 MAX_STORED_BODY_CHARS = 100_000
+logger = logging.getLogger("uvicorn.error")
+
+GOOGLE_GMAIL_ERROR_CATEGORIES = {
+    "accessNotConfigured": "gmail_api_disabled",
+    "insufficientPermissions": "gmail_insufficient_permissions",
+    "rateLimitExceeded": "gmail_api_rate_limited",
+    "userRateLimitExceeded": "gmail_api_rate_limited",
+    "dailyLimitExceeded": "gmail_api_rate_limited",
+    "quotaExceeded": "gmail_api_rate_limited",
+    "backendError": "gmail_api_server_error",
+    "internalError": "gmail_api_server_error",
+}
+
+
+def _allowlisted_google_error_reason(error: HttpError) -> str | None:
+    try:
+        payload = json.loads(error.content)
+    except (TypeError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error_payload = payload.get("error")
+    if not isinstance(error_payload, dict):
+        return None
+    details = error_payload.get("errors")
+    if not isinstance(details, list):
+        return None
+    for detail in details:
+        reason = detail.get("reason") if isinstance(detail, dict) else None
+        if reason in GOOGLE_GMAIL_ERROR_CATEGORIES:
+            return reason
+    return None
 
 
 class GmailSyncError(RuntimeError):
@@ -357,13 +391,29 @@ class GmailSynchronizer:
         except HttpError as exc:
             response = getattr(exc, "resp", None)
             status_code = getattr(response, "status", None)
+            reason = _allowlisted_google_error_reason(exc)
+            logger.warning(
+                "Gmail API request rejected status=%s reason=%s",
+                status_code if isinstance(status_code, int) else "unknown",
+                reason or "unclassified",
+            )
             if status_code == 404:
                 raise GmailResourceNotFound from None
-            if status_code == 429 or (
-                isinstance(status_code, int) and status_code >= 500
-            ):
-                raise GmailSyncError("gmail_api_unavailable", retryable=True) from None
-            raise GmailSyncError("gmail_api_rejected", retryable=False) from None
+            if status_code == 429:
+                raise GmailSyncError(
+                    "gmail_api_rate_limited",
+                    retryable=True,
+                ) from None
+            if isinstance(status_code, int) and status_code >= 500:
+                raise GmailSyncError(
+                    "gmail_api_server_error",
+                    retryable=True,
+                ) from None
+            category = GOOGLE_GMAIL_ERROR_CATEGORIES.get(reason)
+            raise GmailSyncError(
+                category or "gmail_api_rejected",
+                retryable=False,
+            ) from None
         except RefreshError:
             raise GmailSyncError("oauth_refresh_rejected", retryable=False) from None
         except (TransportError, requests.RequestException, OSError) as exc:
