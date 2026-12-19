@@ -52,6 +52,16 @@ class Priority(str, Enum):
     LOW = "LOW"
 
 
+class TopicCategory(str, Enum):
+    SCHOLARSHIP_OPPORTUNITY = "scholarship_opportunity"
+    INTERNSHIP_JOB = "internship_job"
+    UNIVERSITY_EDUCATION = "university_education"
+    PERSONAL = "personal"
+    NEWSLETTER_PROMOTION = "newsletter_promotion"
+    SECURITY_ALERT = "security_alert"
+    UNCLEAR = "unclear"
+
+
 class ReviewFlag(str, Enum):
     AMBIGUOUS_RESPONSE = "ambiguous_response"
     AMBIGUOUS_DEADLINE = "ambiguous_deadline"
@@ -302,6 +312,59 @@ _SERIOUS_CONSEQUENCE = re.compile(
     r"eligibility will end|offer will be withdrawn)\b",
     re.IGNORECASE,
 )
+
+_TOPIC_PATTERNS = (
+    (
+        TopicCategory.SECURITY_ALERT,
+        re.compile(
+            r"\b(?:security alert|sign[ -]in|password reset|verification code|"
+            r"two[ -]step|2[ -]step|new device|suspicious activity|"
+            r"account recovery|one[ -]time code|unrecognized login)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        TopicCategory.SCHOLARSHIP_OPPORTUNITY,
+        re.compile(
+            r"\b(?:scholarships?|fellowships?|financial aid|grant application|"
+            r"award application|tuition award)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        TopicCategory.INTERNSHIP_JOB,
+        re.compile(
+            r"\b(?:internships?|job opening|job application|interview invitation|"
+            r"employment offer|hiring|career opportunity)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        TopicCategory.NEWSLETTER_PROMOTION,
+        re.compile(
+            r"\b(?:newsletter|weekly digest|unsubscribe|promotion|coupon|"
+            r"sale ends|special offer|marketing update)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        TopicCategory.UNIVERSITY_EDUCATION,
+        re.compile(
+            r"\b(?:university|campus|course registration|class schedule|lecture|"
+            r"semester|academic advising|student portal|exam schedule|"
+            r"tuition statement)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        TopicCategory.PERSONAL,
+        re.compile(
+            r"\b(?:birthday|family|friend|dinner invitation|weekend plans|"
+            r"wedding|personal note|catching up|holiday plans)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
 def _prepare_message(
     message_id: str,
     sender_email: str,
@@ -367,6 +430,32 @@ def prepare_context(context: MessageContext) -> tuple[PreparedMessage, ...]:
     return (current, *previous[:MAX_THREAD_CONTEXT])
 
 
+def classify_topic(context: MessageContext) -> TopicCategory:
+    """Return a conservative topic label independently of action and urgency."""
+    current = prepare_context(context)[0]
+    source = f"{current.subject}\n{current.unquoted_text}"
+    matches = {
+        category
+        for category, pattern in _TOPIC_PATTERNS
+        if pattern.search(source)
+    }
+    if TopicCategory.SECURITY_ALERT in matches:
+        return TopicCategory.SECURITY_ALERT
+    if matches == {
+        TopicCategory.SCHOLARSHIP_OPPORTUNITY,
+        TopicCategory.UNIVERSITY_EDUCATION,
+    }:
+        return TopicCategory.SCHOLARSHIP_OPPORTUNITY
+    if matches == {
+        TopicCategory.INTERNSHIP_JOB,
+        TopicCategory.UNIVERSITY_EDUCATION,
+    }:
+        return TopicCategory.INTERNSHIP_JOB
+    if len(matches) == 1:
+        return next(iter(matches))
+    return TopicCategory.UNCLEAR
+
+
 def _span_for_match(message_id: str, text: str, match: re.Match) -> EvidenceSpan:
     return EvidenceSpan(
         message_id=message_id,
@@ -419,6 +508,7 @@ def _make_result(
     model_name: str,
     latency_ms: float,
     priority_suggestion: Priority | None = None,
+    evaluation_time: datetime | None = None,
 ) -> Classification:
     if response_requirement == ResponseRequirement.UNCLEAR:
         flags.add(ReviewFlag.AMBIGUOUS_RESPONSE)
@@ -444,7 +534,7 @@ def _make_result(
             else ActionCompletion.NOT_APPLICABLE
         )
     priority = calculate_priority(
-        now=datetime.now(UTC),
+        now=evaluation_time or datetime.now(UTC),
         deadline_at=deadline_at,
         deadline_type=deadline_type,
         response_requirement=response_requirement,
@@ -680,6 +770,7 @@ def _deterministic_classification(
     context: MessageContext,
     prepared: tuple[PreparedMessage, ...],
     started_at: float,
+    evaluation_time: datetime | None = None,
 ) -> Classification | None:
     current = prepared[0]
     text = current.unquoted_text
@@ -701,6 +792,7 @@ def _deterministic_classification(
             provider="rules",
             model_name="rules-v1",
             latency_ms=(monotonic_time.perf_counter() - started_at) * 1000,
+            evaluation_time=evaluation_time,
         )
 
     temporal = _TEMPORAL_CUE.search(text)
@@ -721,6 +813,7 @@ def _deterministic_classification(
             provider="rules",
             model_name="rules-v1",
             latency_ms=(monotonic_time.perf_counter() - started_at) * 1000,
+            evaluation_time=evaluation_time,
         )
 
     is_promotion = "CATEGORY_PROMOTIONS" in context.gmail_labels
@@ -747,6 +840,7 @@ def _deterministic_classification(
             provider="rules",
             model_name="rules-v1",
             latency_ms=(monotonic_time.perf_counter() - started_at) * 1000,
+            evaluation_time=evaluation_time,
         )
 
     if response_match is not None and temporal is None:
@@ -766,6 +860,7 @@ def _deterministic_classification(
             provider="rules",
             model_name="rules-v1",
             latency_ms=(monotonic_time.perf_counter() - started_at) * 1000,
+            evaluation_time=evaluation_time,
         )
     return None
 
@@ -856,10 +951,17 @@ def _validate_model_evidence(
 async def classify_message(
     context: MessageContext,
     provider: ClassificationProvider | None,
+    *,
+    evaluation_time: datetime | None = None,
 ) -> Classification:
     started_at = monotonic_time.perf_counter()
     prepared = prepare_context(context)
-    deterministic = _deterministic_classification(context, prepared, started_at)
+    deterministic = _deterministic_classification(
+        context,
+        prepared,
+        started_at,
+        evaluation_time,
+    )
     if deterministic is not None:
         return deterministic
     if provider is None:
@@ -880,6 +982,7 @@ async def classify_message(
             provider="rules",
             model_name="rules-fallback-v1",
             latency_ms=(monotonic_time.perf_counter() - started_at) * 1000,
+            evaluation_time=evaluation_time,
         )
         return result.model_copy(
             update={
@@ -934,6 +1037,7 @@ async def classify_message(
         model_name=provider.model_name,
         latency_ms=(monotonic_time.perf_counter() - started_at) * 1000,
         priority_suggestion=output.priority_suggestion,
+        evaluation_time=evaluation_time,
     )
 
 
@@ -944,6 +1048,7 @@ async def classify_with_retries(
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     retry_delay_seconds: float = 0.1,
     sleep=asyncio.sleep,
+    evaluation_time: datetime | None = None,
 ) -> Classification | DeadLetter:
     if max_attempts < 1:
         raise ValueError("max_attempts must be at least one")
@@ -955,7 +1060,11 @@ async def classify_with_retries(
     rejected_deadline_claims = 0
     for attempts in range(1, max_attempts + 1):
         try:
-            result = await classify_message(context, provider)
+            result = await classify_message(
+                context,
+                provider,
+                evaluation_time=evaluation_time,
+            )
             if rejected_deadline_claims:
                 updated_flags = set(result.review_flags)
                 updated_flags.add(ReviewFlag.REJECTED_DEADLINE_CLAIM)
